@@ -62,6 +62,19 @@ WIKI_TIMEOUT_SECONDS = 4.0
 MEMORY_WINDOW_SIZE = 8                  # Number of previous conversation turns preserved in memory window
 TOP_K_CHUNKS = 4                         # Number of top relevant material chunks retrieved for context
 
+# ── Idempotency Configuration ──────────────────────────────
+TUTOR_ASK_IDEMPOTENCY_SCOPE = "tutor_ask"
+TUTOR_ASK_IDEMPOTENCY_TTL_S = 86400
+TUTOR_ASK_LOCK_TTL_S = 180
+
+TUTOR_SESSION_IDEMPOTENCY_SCOPE = "tutor_sessions_create"
+TUTOR_SESSION_IDEMPOTENCY_TTL_S = 3600
+TUTOR_SESSION_LOCK_TTL_S = 30
+
+TUTOR_CHAT_SAVE_IDEMPOTENCY_SCOPE = "tutor_chat_save"
+TUTOR_CHAT_SAVE_IDEMPOTENCY_TTL_S = 3600
+TUTOR_CHAT_SAVE_LOCK_TTL_S = 30
+
 # ── Observability & Tracing Configuration (LangSmith) ────
 DEFAULT_LANGSMITH_PROJECT = "study-buddy"
 DEFAULT_ENVIRONMENT = "production"

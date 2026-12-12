@@ -1,7 +1,8 @@
 import asyncio
 import time
+from typing import Optional
 from loguru import logger
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Header, Response
 
 from src.summary_generator.summary import summarizer, web_summarizer, fetch_web_content
 from src.materials.text_utils import chunk_text
@@ -13,8 +14,20 @@ from src.store import (
 )
 from src.dependencies import get_current_user_id, get_current_user
 from src.config import settings
+from src.idempotency import (
+    IDEMPOTENCY_HEADER_NAME,
+    begin_idempotency,
+    complete_idempotency,
+    release_idempotency,
+    apply_idempotency_headers,
+)
 from .schemas import SummarizeRequest, SummarizeResponse
-from .constants import MAX_COMBINED_TEXT_LEN
+from .constants import (
+    MAX_COMBINED_TEXT_LEN,
+    SUMMARIZE_IDEMPOTENCY_SCOPE,
+    SUMMARIZE_IDEMPOTENCY_TTL_S,
+    SUMMARIZE_LOCK_TTL_S,
+)
 
 router = APIRouter(prefix="/api/materials", tags=["Summarizer"])
 
@@ -22,26 +35,40 @@ router = APIRouter(prefix="/api/materials", tags=["Summarizer"])
 @router.post("/summarize", response_model=SummarizeResponse)
 async def generate_summary(
     body: SummarizeRequest,
+    response: Response,
+    idempotency_key: Optional[str] = Header(default=None, alias=IDEMPOTENCY_HEADER_NAME),
     user_id: str = Depends(get_current_user_id),
     current_user=Depends(get_current_user),
 ):
-    # Atomically reserve a daily request slot before starting expensive generation.
+    # Check idempotency BEFORE reserving a daily quota slot or invoking the LLM.
+    lease = await begin_idempotency(
+        scope=SUMMARIZE_IDEMPOTENCY_SCOPE,
+        user_id=user_id,
+        header_key=idempotency_key,
+        payload=body,
+        lock_ttl_s=SUMMARIZE_LOCK_TTL_S,
+        result_ttl_s=SUMMARIZE_IDEMPOTENCY_TTL_S,
+    )
+    if lease is not None and lease.is_replay:
+        apply_idempotency_headers(response, lease)
+        return SummarizeResponse(**lease.replay_response)
+
     user_email = current_user.get("email") if isinstance(current_user, dict) else getattr(current_user, "email", None)
     is_admin = bool(user_email and user_email in ADMIN_EMAILS)
-    if not atomic_check_and_increment_daily_limit(user_id, email=user_email, limit=20):
-        raise HTTPException(429, "Daily limit of 20 requests reached. Come back tomorrow!")
-
-    mat = get_material(body.material_id)
-    if not mat:
-        if not is_admin:
-            decrement_daily_usage(user_id)
-        raise HTTPException(404, "Material not found")
-    if mat.get("user_id") != user_id:
-        if not is_admin:
-            decrement_daily_usage(user_id)
-        raise HTTPException(403, "Access denied")
+    quota_reserved = False
 
     try:
+        # Atomically reserve a daily request slot before starting expensive generation.
+        if not atomic_check_and_increment_daily_limit(user_id, email=user_email, limit=20):
+            raise HTTPException(429, "Daily limit of 20 requests reached. Come back tomorrow!")
+        quota_reserved = True
+
+        mat = get_material(body.material_id)
+        if not mat:
+            raise HTTPException(404, "Material not found")
+        if mat.get("user_id") != user_id:
+            raise HTTPException(403, "Access denied")
+
         start = time.time()
         loop = asyncio.get_event_loop()
 
@@ -111,14 +138,19 @@ async def generate_summary(
             model_name=settings.model_name,
         )
 
-        return SummarizeResponse(summary=summary, time_taken=elapsed)
+        summary_resp = SummarizeResponse(summary=summary, time_taken=elapsed)
+        await complete_idempotency(lease, summary_resp)
+        apply_idempotency_headers(response, lease)
+        return summary_resp
     except HTTPException:
-        # Refund on any HTTP exception raised inside the try block (e.g. 400).
-        if not is_admin:
+        await release_idempotency(lease)
+        # Refund on any HTTP exception raised inside the try block (e.g. 400, 403, 404).
+        if quota_reserved and not is_admin:
             decrement_daily_usage(user_id)
         raise
     except Exception as e:
-        if not is_admin:
+        await release_idempotency(lease)
+        if quota_reserved and not is_admin:
             decrement_daily_usage(user_id)
         raise HTTPException(500, f"Summarization failed: {e}")
 

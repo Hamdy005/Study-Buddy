@@ -11,6 +11,11 @@ WIKI_DOC_CONTENT_CHARS_MAX = 60000
 ARXIV_TOP_K_RESULTS = 1
 ARXIV_DOC_CONTENT_CHARS_MAX = 30000 
 
+# ── Idempotency Configuration ──────────────────────────────
+SUMMARIZE_IDEMPOTENCY_SCOPE = "materials_summarize"
+SUMMARIZE_IDEMPOTENCY_TTL_S = 86400
+SUMMARIZE_LOCK_TTL_S = 300
+
 SUMMARIZER_PROMPT_TEMPLATE = PromptTemplate(
     input_variables=["input"],
     template="""\

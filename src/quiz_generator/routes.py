@@ -1,17 +1,30 @@
 import asyncio
 from loguru import logger
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Header, Response
 from typing import Optional
 from src.quiz_generator.quiz import smart_quiz_generator
 from src.store import get_material, get_chunks, save_chunks, get_summary, save_quiz, get_quizzes, save_quiz_result, get_quiz_results, atomic_check_and_increment_daily_limit, decrement_daily_usage, ADMIN_EMAILS
 from src.dependencies import get_current_user_id, get_current_user
 from src.config import settings
+from src.idempotency import (
+    IDEMPOTENCY_HEADER_NAME,
+    begin_idempotency,
+    complete_idempotency,
+    release_idempotency,
+    apply_idempotency_headers,
+)
 from .schemas import QuizRequest, QuizResponse, SaveQuizResultRequest
 from .constants import (
     MIN_MCQ_COUNT,
     MAX_MCQ_COUNT,
     MIN_TF_COUNT,
     MAX_TF_COUNT,
+    QUIZ_GENERATE_IDEMPOTENCY_SCOPE,
+    QUIZ_GENERATE_IDEMPOTENCY_TTL_S,
+    QUIZ_GENERATE_LOCK_TTL_S,
+    QUIZ_SAVE_RESULT_IDEMPOTENCY_SCOPE,
+    QUIZ_SAVE_RESULT_IDEMPOTENCY_TTL_S,
+    QUIZ_SAVE_RESULT_LOCK_TTL_S,
 )
 
 router = APIRouter(prefix="/api/quiz", tags=["Quiz"])
@@ -28,22 +41,40 @@ async def get_quiz_list(
 @router.post("/generate", response_model=QuizResponse)
 async def generate_quiz(
     body: QuizRequest,
+    response: Response,
+    idempotency_key: Optional[str] = Header(default=None, alias=IDEMPOTENCY_HEADER_NAME),
     user_id: str = Depends(get_current_user_id),
     current_user=Depends(get_current_user),
 ):
-    # Atomically reserve a daily request slot before starting expensive generation.
+    # Check idempotency BEFORE reserving a daily quota slot or invoking the LLM.
+    lease = await begin_idempotency(
+        scope=QUIZ_GENERATE_IDEMPOTENCY_SCOPE,
+        user_id=user_id,
+        header_key=idempotency_key,
+        payload=body,
+        lock_ttl_s=QUIZ_GENERATE_LOCK_TTL_S,
+        result_ttl_s=QUIZ_GENERATE_IDEMPOTENCY_TTL_S,
+    )
+    if lease is not None and lease.is_replay:
+        apply_idempotency_headers(response, lease)
+        return QuizResponse(**lease.replay_response)
+
     user_email = current_user.get("email") if isinstance(current_user, dict) else getattr(current_user, "email", None)
     is_admin = bool(user_email and user_email in ADMIN_EMAILS)
-    if not atomic_check_and_increment_daily_limit(user_id, email=user_email, limit=20):
-        raise HTTPException(429, "Daily limit of 20 requests reached. Come back tomorrow!")
-
-    body.difficulty = body.difficulty.capitalize()
-    if body.mcq_count < MIN_MCQ_COUNT or body.mcq_count > MAX_MCQ_COUNT:
-        raise HTTPException(400, f"MCQ count must be between {MIN_MCQ_COUNT} and {MAX_MCQ_COUNT}")
-    if body.tf_count < MIN_TF_COUNT or body.tf_count > MAX_TF_COUNT:
-        raise HTTPException(400, f"True/False count must be between {MIN_TF_COUNT} and {MAX_TF_COUNT}")
+    quota_reserved = False
 
     try:
+        # Atomically reserve a daily request slot before starting expensive generation.
+        if not atomic_check_and_increment_daily_limit(user_id, email=user_email, limit=20):
+            raise HTTPException(429, "Daily limit of 20 requests reached. Come back tomorrow!")
+        quota_reserved = True
+
+        body.difficulty = body.difficulty.capitalize()
+        if body.mcq_count < MIN_MCQ_COUNT or body.mcq_count > MAX_MCQ_COUNT:
+            raise HTTPException(400, f"MCQ count must be between {MIN_MCQ_COUNT} and {MAX_MCQ_COUNT}")
+        if body.tf_count < MIN_TF_COUNT or body.tf_count > MAX_TF_COUNT:
+            raise HTTPException(400, f"True/False count must be between {MIN_TF_COUNT} and {MAX_TF_COUNT}")
+
         quiz = None
         material_id = body.material_id
 
@@ -159,22 +190,28 @@ async def generate_quiz(
             model_name=settings.model_name,
         )
 
-        return QuizResponse(quiz=quiz, quiz_id=saved["id"])
+        quiz_resp = QuizResponse(quiz=quiz, quiz_id=saved["id"])
+        await complete_idempotency(lease, quiz_resp)
+        apply_idempotency_headers(response, lease)
+        return quiz_resp
     except ValueError as e:
         logger.warning(f"Validation error in generate_quiz: {str(e)}")
+        await release_idempotency(lease)
         # Refund the reserved slot — validation errors are our fault, not the user's.
-        if not is_admin:
+        if quota_reserved and not is_admin:
             decrement_daily_usage(user_id)
         raise HTTPException(400, str(e))
     except HTTPException:
+        await release_idempotency(lease)
         # Re-raise HTTP exceptions as-is (403, 400, etc.).
-        if not is_admin:
+        if quota_reserved and not is_admin:
             decrement_daily_usage(user_id)
         raise
     except Exception as e:
         logger.error(f"Quiz generation failed: {str(e)}", exc_info=True)
+        await release_idempotency(lease)
         # Refund: generation/save failed through no fault of the user.
-        if not is_admin:
+        if quota_reserved and not is_admin:
             decrement_daily_usage(user_id)
         raise HTTPException(500, f"Quiz generation failed: {e}")
 
@@ -182,10 +219,31 @@ async def generate_quiz(
 @router.post("/save-result")
 async def save_result(
     body: SaveQuizResultRequest,
+    response: Response,
+    idempotency_key: Optional[str] = Header(default=None, alias=IDEMPOTENCY_HEADER_NAME),
     user_id: str = Depends(get_current_user_id),
 ):
-    save_quiz_result(body.quiz_id, user_id, body.result_data)
-    return {"status": "ok"}
+    lease = await begin_idempotency(
+        scope=QUIZ_SAVE_RESULT_IDEMPOTENCY_SCOPE,
+        user_id=user_id,
+        header_key=idempotency_key,
+        payload=body,
+        lock_ttl_s=QUIZ_SAVE_RESULT_LOCK_TTL_S,
+        result_ttl_s=QUIZ_SAVE_RESULT_IDEMPOTENCY_TTL_S,
+    )
+    if lease is not None and lease.is_replay:
+        apply_idempotency_headers(response, lease)
+        return lease.replay_response
+
+    try:
+        save_quiz_result(body.quiz_id, user_id, body.result_data)
+        result = {"status": "ok"}
+        await complete_idempotency(lease, result)
+        apply_idempotency_headers(response, lease)
+        return result
+    except Exception:
+        await release_idempotency(lease)
+        raise
 
 
 @router.get("/results/{quiz_id}")

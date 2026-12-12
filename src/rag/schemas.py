@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from pydantic import BaseModel, Field
 from typing import Optional, Any, Literal
 
+from src.idempotency import IDEMPOTENCY_KEY_MAX_LEN
+
 # Search input schema for tools
 class SearchInput(BaseModel):
     query: str = Field(description="The search query or topic to look up")
@@ -40,6 +42,7 @@ class TutorQuery(BaseModel):
     session_id: Optional[str] = None   # preferred
     memory_id: Optional[str] = None    # legacy fallback
     topic: Optional[str] = None        # Optional topic name context
+    idempotency_key: Optional[str] = Field(default=None, max_length=IDEMPOTENCY_KEY_MAX_LEN)
 
 
 class TutorResponse(BaseModel):
@@ -70,6 +73,7 @@ class FeedbackRequest(BaseModel):
 class SessionRequest(BaseModel):
     material_id: str
     title: Optional[str] = "Chat Session"
+    idempotency_key: Optional[str] = Field(default=None, max_length=IDEMPOTENCY_KEY_MAX_LEN)
 
 
 class RenameSessionRequest(BaseModel):
@@ -83,6 +87,7 @@ class ExtractTitleRequest(BaseModel):
 class SaveChatRequest(BaseModel):
     material_id: str
     messages: list[dict[str, Any]]
+    idempotency_key: Optional[str] = Field(default=None, max_length=IDEMPOTENCY_KEY_MAX_LEN)
 
 
 # ── CRAG Pipeline Schemas ─────────────────────────────────────────

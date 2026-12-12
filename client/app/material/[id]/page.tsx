@@ -66,7 +66,17 @@ import { Separator } from '@/components/ui/separator'
 import { UserDropdown } from '@/components/user-dropdown'
 import { UsageStats } from '@/components/usage-stats'
 import { useAuth } from '@/contexts/auth-context'
-import { materialsAPI, tutorAPI, quizAPI, usageAPI, asrAPI, getWebSocketUrl, getApiToken } from '@/lib/api'
+import {
+  materialsAPI,
+  tutorAPI,
+  quizAPI,
+  usageAPI,
+  asrAPI,
+  getWebSocketUrl,
+  getApiToken,
+  getOrCreateIdempotencyKey,
+  clearIdempotencyKey,
+} from '@/lib/api'
 import type { Material, ChatMessage, QuizQuestion, QuizResult, ChatSession } from '@/lib/api'
 
 function sanitizeMathHtml(html: string): string {
@@ -708,14 +718,22 @@ function SummaryTab({ materialId, sourceType, materialTitle, isGenerating, setIs
     }
   }, [materialId, sourceType])
 
+  const isSummarizingRef = useRef(false)
+
   const generateSummary = async () => {
+    if (isSummarizingRef.current) return
+    isSummarizingRef.current = true
+    const idemScope = `summarize:${materialId}`
+    const idemKey = getOrCreateIdempotencyKey(idemScope)
+
     setIsLoadingExisting(false)
     setIsGenerating(true)
     localStorage.setItem(`generating_summary_${materialId}`, 'true')
     startSummaryPoller() // Start polling in case we navigate away and back
 
     try {
-      const result = await materialsAPI.summarize(materialId)
+      const result = await materialsAPI.summarize(materialId, idemKey)
+      clearIdempotencyKey(idemScope)
       if (isMounted.current) {
         setSummary(result.summary)
         setIsLoadingExisting(false)
@@ -725,6 +743,7 @@ function SummaryTab({ materialId, sourceType, materialTitle, isGenerating, setIs
     } catch {
       toast.error('Failed to generate summary. Please try again.')
     } finally {
+      isSummarizingRef.current = false
       if (isMounted.current) {
         setIsGenerating(false)
         localStorage.removeItem(`generating_summary_${materialId}`)
@@ -1162,8 +1181,11 @@ function ChatTab({ materialId, sourceType, topic, materialTitle }: {
         if (data.length > 0) {
           if (isMounted.current) setCurrentSessionId(data[0].id)
         } else {
+          const initScope = `init_session:${materialId}`
+          const initKey = getOrCreateIdempotencyKey(initScope)
           try {
-            const newSession = await tutorAPI.createSession(materialId, 'Untitled Chat')
+            const newSession = await tutorAPI.createSession(materialId, 'Untitled Chat', initKey)
+            clearIdempotencyKey(initScope)
             if (isMounted.current) {
               setSessions([newSession])
               setCurrentSessionId(newSession.id)
@@ -1305,10 +1327,18 @@ function ChatTab({ materialId, sourceType, topic, materialTitle }: {
     }
   }, [messages])
 
+  const isCreatingSessionRef = useRef(false)
+
   const createNewSession = async () => {
+    if (isCreatingSessionRef.current) return
+    isCreatingSessionRef.current = true
+    const idemScope = `create_session:${materialId}`
+    const idemKey = getOrCreateIdempotencyKey(idemScope)
+
     setIsCreatingSession(true)
     try {
-      const newSession = await tutorAPI.createSession(materialId, 'Untitled Chat')
+      const newSession = await tutorAPI.createSession(materialId, 'Untitled Chat', idemKey)
+      clearIdempotencyKey(idemScope)
       setSessions([...sessions, newSession])
       setCurrentSessionId(newSession.id)
       setMessages([])
@@ -1318,6 +1348,7 @@ function ChatTab({ materialId, sourceType, topic, materialTitle }: {
     } catch (err) {
       toast.error('Failed to create new session')
     } finally {
+      isCreatingSessionRef.current = false
       setIsCreatingSession(false)
     }
   }
@@ -1363,8 +1394,11 @@ function ChatTab({ materialId, sourceType, topic, materialTitle }: {
 
     let sessionId = currentSessionId
     if (!sessionId) {
+      const initScope = `create_session:${materialId}`
+      const initKey = getOrCreateIdempotencyKey(initScope)
       try {
-        const newSession = await tutorAPI.createSession(materialId, 'Untitled Chat')
+        const newSession = await tutorAPI.createSession(materialId, 'Untitled Chat', initKey)
+        clearIdempotencyKey(initScope)
         setSessions([newSession])
         setCurrentSessionId(newSession.id)
         sessionId = newSession.id
@@ -1592,8 +1626,11 @@ function ChatTab({ materialId, sourceType, topic, materialTitle }: {
     } else {
       // Fall back to HTTP POST /api/tutor/ask if WS is unavailable
       setWsFallback(true)
+      const askScope = `tutor_ask:${sessionId}:${currentInput}`
+      const askKey = getOrCreateIdempotencyKey(askScope)
       try {
-        const data = await tutorAPI.ask(currentInput, sourceType, materialId, sessionId!)
+        const data = await tutorAPI.ask(currentInput, sourceType, materialId, sessionId!, askKey)
+        clearIdempotencyKey(askScope)
         if (data.intent) {
           setCurrentQueryIntent(data.intent as any)
         }
@@ -2368,8 +2405,16 @@ function QuizTab({ materialId, sourceType, topic, materialTitle, isGenerating, s
     }
   }, [materialId, sourceType])
 
+  const isGeneratingQuizRef = useRef(false)
+
   // ── Generate quiz ────────────────────────────────────
   const generateQuiz = async () => {
+    if (isGeneratingQuizRef.current) return
+    isGeneratingQuizRef.current = true
+
+    const idemScope = `quiz_gen:${materialId}:${difficulty}:${mcqCount}:${tfCount}:${sourceType}:${topic || ''}`
+    const idemKey = getOrCreateIdempotencyKey(idemScope)
+
     const baselineQuizId = quizId
     setIsGenerating(true)
     setQuestions([])
@@ -2389,7 +2434,9 @@ function QuizTab({ materialId, sourceType, topic, materialTitle, isGenerating, s
         sourceType,
         materialId,
         topic,
+        idemKey,
       )
+      clearIdempotencyKey(idemScope)
       if (isMounted.current) {
         generated = true
         setQuizId(data.quiz_id)
@@ -2411,6 +2458,7 @@ function QuizTab({ materialId, sourceType, topic, materialTitle, isGenerating, s
       // Always refresh usage on failure
       refreshUsage()
     } finally {
+      isGeneratingQuizRef.current = false
       if (isMounted.current && !generated) {
         stopQuizGenerating()
       }
@@ -2436,7 +2484,12 @@ function QuizTab({ materialId, sourceType, topic, materialTitle, isGenerating, s
     setResult(resultData)
     if (quizId) {
       clearQuizDraft(quizId)
-      quizAPI.saveResult(quizId, resultData as unknown as Record<string, unknown>).catch(() => { })
+      const saveScope = `quiz_save:${quizId}`
+      const saveKey = getOrCreateIdempotencyKey(saveScope)
+      quizAPI
+        .saveResult(quizId, resultData as unknown as Record<string, unknown>, saveKey)
+        .then(() => clearIdempotencyKey(saveScope))
+        .catch(() => { })
     }
     toast.success(`Quiz completed! Score: ${resultData.score}%`)
   }

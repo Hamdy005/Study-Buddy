@@ -94,6 +94,56 @@ function buildHeaders(token: string | null): HeadersInit {
   }
 }
 
+// ── Idempotency key generation & per-action persistence ──────────────────────
+
+const _pendingIdempotencyKeys = new Map<string, string>()
+const IDEM_STORAGE_PREFIX = 'idem_key:'
+
+export function generateIdempotencyKey(): string {
+  if (typeof globalThis !== 'undefined' && globalThis.crypto?.randomUUID) {
+    return globalThis.crypto.randomUUID()
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`
+}
+
+export function getOrCreateIdempotencyKey(actionId: string): string {
+  const cached = _pendingIdempotencyKeys.get(actionId)
+  if (cached) return cached
+
+  if (typeof window !== 'undefined') {
+    try {
+      const stored = window.sessionStorage.getItem(`${IDEM_STORAGE_PREFIX}${actionId}`)
+      if (stored && stored.trim()) {
+        _pendingIdempotencyKeys.set(actionId, stored)
+        return stored
+      }
+    } catch { /* ignore storage errors */ }
+  }
+
+  const key = generateIdempotencyKey()
+  _pendingIdempotencyKeys.set(actionId, key)
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.setItem(`${IDEM_STORAGE_PREFIX}${actionId}`, key)
+    } catch { /* ignore storage errors */ }
+  }
+  return key
+}
+
+export function clearIdempotencyKey(actionId: string): void {
+  _pendingIdempotencyKeys.delete(actionId)
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.removeItem(`${IDEM_STORAGE_PREFIX}${actionId}`)
+    } catch { /* ignore storage errors */ }
+  }
+}
+
+function withIdempotencyHeader(idempotencyKey?: string): Record<string, string> {
+  const key = (idempotencyKey ?? generateIdempotencyKey()).trim()
+  return key ? { 'Idempotency-Key': key } : {}
+}
+
 let _forceSignOutListeners: Array<() => void> = []
 let _forceSignOutTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -177,46 +227,82 @@ async function refreshToken(): Promise<string | null> {
 
 // ── Core fetch wrapper ────────────────────────────────────────────────────────
 
+const MAX_IN_FLIGHT_409_RETRIES = 3
+
+function getHeaderValue(headers: HeadersInit | undefined, name: string): string | undefined {
+  if (!headers) return undefined
+  const lower = name.toLowerCase()
+  if (headers instanceof Headers) {
+    return headers.get(name) ?? undefined
+  }
+  if (Array.isArray(headers)) {
+    const match = headers.find(([k]) => k.toLowerCase() === lower)
+    return match?.[1]
+  }
+  const entry = Object.entries(headers).find(([k]) => k.toLowerCase() === lower)
+  return entry?.[1]
+}
+
 async function fetchAPI<T>(
   endpoint: string,
   options: RequestInit = {}
 ): Promise<T> {
-  const token = getApiToken()
+  let token = getApiToken()
 
   // Don't fire a network request without a token — let the caller handle it.
   if (!token) {
     throw new Error('Not authenticated')
   }
 
-  const response = await fetch(`${API_BASE_URL}${endpoint}`, {
-    ...options,
-    credentials: 'omit',
-    headers: { ...buildHeaders(token), ...options.headers },
-  })
+  const hasIdempotencyKey = Boolean(getHeaderValue(options.headers, 'Idempotency-Key'))
+
+  const sendRequest = (authToken: string) =>
+    fetch(`${API_BASE_URL}${endpoint}`, {
+      ...options,
+      credentials: 'omit',
+      headers: { ...buildHeaders(authToken), ...options.headers },
+    })
+
+  let response = await sendRequest(token)
 
   // ── Token-refresh retry ───────────────────────────────────────────────────
   // If the server returns 401 the access token has likely expired.
-  // Call our /api/auth/refresh (cookie sent automatically) and retry once.
+  // Call our /api/auth/refresh (cookie sent automatically) and retry once
+  // with the exact same options (preserving any Idempotency-Key).
   if (response.status === 401) {
     const freshToken = await refreshToken()
     if (freshToken) {
-      const retryResponse = await fetch(`${API_BASE_URL}${endpoint}`, {
-        ...options,
-        credentials: 'omit',
-        headers: { ...buildHeaders(freshToken), ...options.headers },
-      })
-      if (retryResponse.status === 401) {
+      token = freshToken
+      response = await sendRequest(token)
+      if (response.status === 401) {
         forceSignOut()
         throw new Error('Session expired. Please sign in again.')
       }
-      if (!retryResponse.ok) {
-        const error = await retryResponse.json().catch(() => ({ message: 'An error occurred' }))
-        throw new Error(error.message || error.detail || `HTTP error! status: ${retryResponse.status}`)
-      }
-      return retryResponse.json()
+    } else {
+      forceSignOut()
+      throw new Error('Session expired. Please sign in again.')
     }
-    forceSignOut()
-    throw new Error('Session expired. Please sign in again.')
+  }
+
+  // ── In-flight idempotency retry (409 + Retry-After) ───────────────────────
+  // If an identical request is still running on the server, wait Retry-After
+  // and poll with the same Idempotency-Key so we replay the single result.
+  let conflictRetries = 0
+  while (
+    response.status === 409 &&
+    hasIdempotencyKey &&
+    conflictRetries < MAX_IN_FLIGHT_409_RETRIES
+  ) {
+    const retryAfterHeader = response.headers.get('Retry-After')
+    if (!retryAfterHeader) break
+    const retrySeconds = Number.parseFloat(retryAfterHeader)
+    const delayMs = Number.isFinite(retrySeconds) && retrySeconds > 0
+      ? Math.min(retrySeconds * 1000, 5000)
+      : 2000
+    conflictRetries += 1
+    await new Promise((resolve) => setTimeout(resolve, delayMs))
+    const currentToken = getApiToken() || token
+    response = await sendRequest(currentToken)
   }
 
   if (!response.ok) {
@@ -409,9 +495,10 @@ export const materialsAPI = {
       body: JSON.stringify({ q }),
     }),
 
-  summarize: (material_id: string) =>
+  summarize: (material_id: string, idempotencyKey?: string) =>
     fetchAPI<{ summary: string; time_taken: number }>('/api/materials/summarize', {
       method: 'POST',
+      headers: withIdempotencyHeader(idempotencyKey),
       body: JSON.stringify({ material_id }),
     }),
 
@@ -438,9 +525,16 @@ export const materialsAPI = {
 }
 
 export const tutorAPI = {
-  ask: (query: string, source_type: string, material_id?: string, session_id?: string) =>
+  ask: (
+    query: string,
+    source_type: string,
+    material_id?: string,
+    session_id?: string,
+    idempotencyKey?: string,
+  ) =>
     fetchAPI<{ answer: string; source: string; time_taken: number; memory_id: string; intent?: string }>('/api/tutor/ask', {
       method: 'POST',
+      headers: withIdempotencyHeader(idempotencyKey),
       body: JSON.stringify({ query, source_type, material_id, session_id }),
     }),
 
@@ -448,9 +542,10 @@ export const tutorAPI = {
   listSessions: (material_id: string) =>
     fetchAPI<ChatSession[]>(`/api/tutor/sessions?material_id=${material_id}`),
 
-  createSession: (material_id: string, title?: string) =>
+  createSession: (material_id: string, title?: string, idempotencyKey?: string) =>
     fetchAPI<ChatSession>('/api/tutor/sessions', {
       method: 'POST',
+      headers: withIdempotencyHeader(idempotencyKey),
       body: JSON.stringify({ material_id, title }),
     }),
 
@@ -475,9 +570,10 @@ export const tutorAPI = {
     ),
 
   // Legacy save/load
-  saveChat: (material_id: string, messages: ChatMessage[]) =>
+  saveChat: (material_id: string, messages: ChatMessage[], idempotencyKey?: string) =>
     fetchAPI<{ status: string }>('/api/tutor/chat/save', {
       method: 'POST',
+      headers: withIdempotencyHeader(idempotencyKey),
       body: JSON.stringify({ material_id, messages }),
     }),
 
@@ -493,9 +589,11 @@ export const quizAPI = {
     source_type: string,
     material_id?: string,
     topic?: string,
+    idempotencyKey?: string,
   ) =>
     fetchAPI<{ quiz: Record<string, unknown>; quiz_id: string }>('/api/quiz/generate', {
       method: 'POST',
+      headers: withIdempotencyHeader(idempotencyKey),
       body: JSON.stringify({ difficulty, mcq_count, tf_count, source_type, material_id, topic }),
     }),
 
@@ -504,9 +602,14 @@ export const quizAPI = {
     return fetchAPI<any[]>(`/api/quiz/list${params}`)
   },
 
-  saveResult: (quiz_id: string, result_data: Record<string, unknown>) =>
+  saveResult: (
+    quiz_id: string,
+    result_data: Record<string, unknown>,
+    idempotencyKey?: string,
+  ) =>
     fetchAPI<{ status: string }>('/api/quiz/save-result', {
       method: 'POST',
+      headers: withIdempotencyHeader(idempotencyKey),
       body: JSON.stringify({ quiz_id, result_data }),
     }),
 

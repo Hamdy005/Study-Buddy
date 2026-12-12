@@ -15,6 +15,15 @@ WIKI_DOC_CONTENT_CHARS_MAX = 60000
 ARXIV_TOP_K_RESULTS = 1
 ARXIV_DOC_CONTENT_CHARS_MAX = 30000 
 
+# ── Idempotency Configuration ──────────────────────────────
+QUIZ_GENERATE_IDEMPOTENCY_SCOPE = "quiz_generate"
+QUIZ_GENERATE_IDEMPOTENCY_TTL_S = 86400
+QUIZ_GENERATE_LOCK_TTL_S = 300
+
+QUIZ_SAVE_RESULT_IDEMPOTENCY_SCOPE = "quiz_save_result"
+QUIZ_SAVE_RESULT_IDEMPOTENCY_TTL_S = 86400
+QUIZ_SAVE_RESULT_LOCK_TTL_S = 30
+
 QUIZ_PROMPT_TEMPLATE = PromptTemplate(
     input_variables=[
         "difficulty", "mcq_count", "tf_count",

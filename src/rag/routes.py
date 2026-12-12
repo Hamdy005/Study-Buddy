@@ -3,15 +3,33 @@ import json
 import asyncio
 import jwt as pyjwt
 from loguru import logger
-from fastapi import APIRouter, HTTPException, Depends, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, HTTPException, Depends, Header, Response, WebSocket, WebSocketDisconnect, status
 from typing import Optional, Any
 
 from src.config import settings
 from src.database import get_supabase, get_auth_supabase
+from src.idempotency import (
+    IDEMPOTENCY_HEADER_NAME,
+    begin_idempotency,
+    complete_idempotency,
+    release_idempotency,
+    apply_idempotency_headers,
+)
 from src.rag.rag import rag_answer, extract_chat_title, rag_answer_stream
 from src.rag.crag import run_crag, run_crag_stream
 from src.rag.tracing import ChatTracer, post_user_feedback
-from src.rag.constants import REFUSAL_PREFIXES
+from src.rag.constants import (
+    REFUSAL_PREFIXES,
+    TUTOR_ASK_IDEMPOTENCY_SCOPE,
+    TUTOR_ASK_IDEMPOTENCY_TTL_S,
+    TUTOR_ASK_LOCK_TTL_S,
+    TUTOR_SESSION_IDEMPOTENCY_SCOPE,
+    TUTOR_SESSION_IDEMPOTENCY_TTL_S,
+    TUTOR_SESSION_LOCK_TTL_S,
+    TUTOR_CHAT_SAVE_IDEMPOTENCY_SCOPE,
+    TUTOR_CHAT_SAVE_IDEMPOTENCY_TTL_S,
+    TUTOR_CHAT_SAVE_LOCK_TTL_S,
+)
 from src.dependencies import get_current_user, get_current_user_id, DEV_USER_ID, _verify_token_cached
 from src.store import (
     get_material, get_chunks, get_summary, get_or_create_memory, append_memory_message,
@@ -281,41 +299,58 @@ async def websocket_chat(websocket: WebSocket):
 @router.post("/ask", response_model=TutorResponse)
 async def ask_tutor(
     body: TutorQuery,
+    response: Response,
+    idempotency_key: Optional[str] = Header(default=None, alias=IDEMPOTENCY_HEADER_NAME),
     user_id: str = Depends(get_current_user_id),
     current_user=Depends(get_current_user),
 ):
     if len(body.query.strip()) < 2:
         raise HTTPException(400, "Query must be at least 2 characters")
 
+    # Check idempotency BEFORE seeding/mutating DB chat_messages, Redis memory, or running CRAG.
+    lease = await begin_idempotency(
+        scope=TUTOR_ASK_IDEMPOTENCY_SCOPE,
+        user_id=user_id,
+        header_key=idempotency_key,
+        payload=body,
+        lock_ttl_s=TUTOR_ASK_LOCK_TTL_S,
+        result_ttl_s=TUTOR_ASK_IDEMPOTENCY_TTL_S,
+    )
+    if lease is not None and lease.is_replay:
+        apply_idempotency_headers(response, lease)
+        return TutorResponse(**lease.replay_response)
+
     # Determine memory key (prefer session_id for persistence)
     mem_key = body.session_id or body.memory_id
 
     # If session_id is provided, seed memory from DB history so context survives restarts
     seed_msgs: list[dict] | None = None
-    if body.session_id:
-        try:
-            seed_msgs = await asyncio.to_thread(get_session_messages, body.session_id)
-        except Exception:
-            seed_msgs = None
-
-    memory, memory_id = await asyncio.to_thread(get_or_create_memory, mem_key, seed_msgs)
-    # Persist user message immediately so it's not lost if generation takes time
-    if body.session_id:
-        try:
-            await asyncio.to_thread(append_session_message, body.session_id, "user", body.query.strip())
-        except Exception:
-            pass
-
     start = time.time()
-    tracer = ChatTracer(
-        user_id     = user_id,
-        session_id  = body.session_id,
-        material_id = body.material_id,
-        feature     = "crag_chat",
-    )
-    tracer.start(body.query, source_type=body.source_type)
+    tracer: Optional[ChatTracer] = None
 
     try:
+        if body.session_id:
+            try:
+                seed_msgs = await asyncio.to_thread(get_session_messages, body.session_id)
+            except Exception:
+                seed_msgs = None
+
+        memory, memory_id = await asyncio.to_thread(get_or_create_memory, mem_key, seed_msgs)
+        # Persist user message immediately so it's not lost if generation takes time
+        if body.session_id:
+            try:
+                await asyncio.to_thread(append_session_message, body.session_id, "user", body.query.strip())
+            except Exception:
+                pass
+
+        tracer = ChatTracer(
+            user_id     = user_id,
+            session_id  = body.session_id,
+            material_id = body.material_id,
+            feature     = "crag_chat",
+        )
+        tracer.start(body.query, source_type=body.source_type)
+
         is_material = bool(body.source_type in ("pdf", "url") and body.material_id)
         if body.source_type in ("pdf", "url"):
             mat = await asyncio.to_thread(get_material, body.material_id) if body.material_id else None
@@ -346,10 +381,13 @@ async def ask_tutor(
         source = f"{body.source_type.upper()} (CRAG)" if is_material else "CRAG"
 
     except HTTPException:
+        await release_idempotency(lease)
         raise
     except Exception as e:
         logger.error(f"Error in ask_tutor: {str(e)}", exc_info=True)
-        tracer.finish_error(e)
+        await release_idempotency(lease)
+        if tracer is not None:
+            tracer.finish_error(e)
         raise HTTPException(500, f"Error generating answer: {e}")
 
     cleaned_answer = clean_summary(answer)
@@ -379,7 +417,7 @@ async def ask_tutor(
     # Close parent trace
     tracer.finish(cleaned_answer, used_fallback=final_ans.low_confidence)
 
-    return TutorResponse(
+    tutor_resp = TutorResponse(
         answer=cleaned_answer,
         source=source,
         time_taken=elapsed,
@@ -387,6 +425,9 @@ async def ask_tutor(
         run_id=tracer.run_id,
         intent=final_ans.intent,
     )
+    await complete_idempotency(lease, tutor_resp)
+    apply_idempotency_headers(response, lease)
+    return tutor_resp
 
 
 # ── Feedback endpoint ──────────────────────────────────────────────────────────
@@ -441,6 +482,8 @@ async def list_sessions(
 @router.post("/sessions")
 async def create_session(
     body: SessionRequest,
+    response: Response,
+    idempotency_key: Optional[str] = Header(default=None, alias=IDEMPOTENCY_HEADER_NAME),
     user_id: str = Depends(get_current_user_id)
 ):
     import uuid
@@ -448,8 +491,27 @@ async def create_session(
         uuid.UUID(body.material_id)
     except ValueError:
         raise HTTPException(400, "Legacy topic format detected. Please delete this topic from your dashboard and recreate it to enable persistent chat.")
-    session = create_chat_session(user_id, body.material_id, body.title or "Chat Session")
-    return session
+
+    lease = await begin_idempotency(
+        scope=TUTOR_SESSION_IDEMPOTENCY_SCOPE,
+        user_id=user_id,
+        header_key=idempotency_key,
+        payload=body,
+        lock_ttl_s=TUTOR_SESSION_LOCK_TTL_S,
+        result_ttl_s=TUTOR_SESSION_IDEMPOTENCY_TTL_S,
+    )
+    if lease is not None and lease.is_replay:
+        apply_idempotency_headers(response, lease)
+        return lease.replay_response
+
+    try:
+        session = create_chat_session(user_id, body.material_id, body.title or "Chat Session")
+        await complete_idempotency(lease, session)
+        apply_idempotency_headers(response, lease)
+        return session
+    except Exception:
+        await release_idempotency(lease)
+        raise
 
 
 @router.get("/sessions/{session_id}/messages")
@@ -520,11 +582,32 @@ async def extract_title(
 @router.post("/chat/save")
 async def save_chat(
     body: SaveChatRequest,
+    response: Response,
+    idempotency_key: Optional[str] = Header(default=None, alias=IDEMPOTENCY_HEADER_NAME),
     user_id: str = Depends(get_current_user_id),
     current_user=Depends(get_current_user),
 ):
-    save_chat_messages(body.material_id, user_id, body.messages)
-    return {"status": "ok"}
+    lease = await begin_idempotency(
+        scope=TUTOR_CHAT_SAVE_IDEMPOTENCY_SCOPE,
+        user_id=user_id,
+        header_key=idempotency_key,
+        payload=body,
+        lock_ttl_s=TUTOR_CHAT_SAVE_LOCK_TTL_S,
+        result_ttl_s=TUTOR_CHAT_SAVE_IDEMPOTENCY_TTL_S,
+    )
+    if lease is not None and lease.is_replay:
+        apply_idempotency_headers(response, lease)
+        return lease.replay_response
+
+    try:
+        save_chat_messages(body.material_id, user_id, body.messages)
+        result = {"status": "ok"}
+        await complete_idempotency(lease, result)
+        apply_idempotency_headers(response, lease)
+        return result
+    except Exception:
+        await release_idempotency(lease)
+        raise
 
 
 @router.get("/chat/{material_id}")
