@@ -2,7 +2,7 @@
 Unit and integration tests for the multi-tier Cascade Reranker:
 - Jina AI API v2 (Primary)
 - Cohere Rerank 3.5 API (Fallback 1)
-- Mistral Reranker Node (Fallback 2 with hardened prompt)
+- LLM Reranker Node (Fallback 2 with hardened prompt)
 - Heuristic Token Overlap (Final safety fallback)
 """
 
@@ -23,8 +23,7 @@ from src.rag.reranker import (
     CascadeReranker,
     CohereReranker,
     JinaAPIReranker,   
-    MISTRAL_RERANK_DEFAULT_MODEL,
-    MistralReranker,
+    LLM_RERANK_DEFAULT_MODEL,
     LLMReranker,
     MockReranker,
 )
@@ -144,16 +143,16 @@ def test_cohere_reranker_missing_key():
             reranker.score("query", ["doc 0"])
 
 
-def test_mistral_reranker_json_parsing_and_clamping():
-    """Verify MistralReranker parses direct JSON, markdown-fenced JSON, and handles padding."""
+def test_llm_reranker_json_parsing_and_clamping():
+    """Verify LLMReranker parses direct JSON, markdown-fenced JSON, and handles padding."""
     llm = MockLLM(text_response='{"scores": [0.95, 0.15]}')
-    reranker = MistralReranker(llm=llm)
+    reranker = LLMReranker(llm=llm)
     scores = reranker.score("What is momentum?", ["passage 1", "passage 2"])
     assert scores == [0.95, 0.15]
 
     # Markdown fence wrapped response
     llm_fenced = MockLLM(text_response='```json\n{"scores": [0.80, 0.30]}\n```')
-    reranker_fenced = MistralReranker(llm=llm_fenced)
+    reranker_fenced = LLMReranker(llm=llm_fenced)
     scores_fenced = reranker_fenced.score("Query", ["p1", "p2"])
     assert scores_fenced == [0.80, 0.30]
 
@@ -168,12 +167,12 @@ def test_cascade_reranker_tier_1_jina_primary():
     """Verify CascadeReranker stops at Tier 1 (Jina AI API v2) when successful."""
     mock_jina = MockReranker(scores=[0.95, 0.85])
     mock_cohere = MockReranker(scores=[0.5, 0.5])
-    mock_mistral = MockReranker(scores=[0.3, 0.3])
+    mock_provider = MockReranker(scores=[0.3, 0.3])
 
     cascade = CascadeReranker(
         jina_reranker=mock_jina,
         cohere_reranker=mock_cohere,
-        mistral_reranker=mock_mistral,
+        llm_reranker=mock_provider,
     )
     scores = cascade.score("Query", ["p1", "p2"])
     assert scores == [0.95, 0.85]
@@ -185,45 +184,45 @@ def test_cascade_reranker_tier_2_cohere_3_5_fallback():
     """Verify CascadeReranker falls back to Tier 2 (Cohere 3.5) when Tier 1 fails."""
     mock_jina = MockReranker(fail=True)
     mock_cohere = MockReranker(scores=[0.77, 0.44])
-    mock_mistral = MockReranker(scores=[0.2, 0.2])
+    mock_provider = MockReranker(scores=[0.2, 0.2])
 
     cascade = CascadeReranker(
         jina_reranker=mock_jina,
         cohere_reranker=mock_cohere,
-        mistral_reranker=mock_mistral,
+        llm_reranker=mock_provider,
     )
     scores = cascade.score("Query", ["p1", "p2"])
     assert scores == [0.77, 0.44]
     assert cascade.last_tier == "cohere_3.5"
-    assert len(mock_mistral.calls) == 0
+    assert len(mock_provider.calls) == 0
 
 
-def test_cascade_reranker_tier_3_mistral_fallback():
-    """Verify CascadeReranker falls back to Tier 3 (Mistral) when Jina and Cohere fail."""
+def test_cascade_reranker_tier_3_provider_fallback():
+    """Verify CascadeReranker falls back to Tier 3 (LLM) when Jina and Cohere fail."""
     mock_jina = MockReranker(fail=True)
     mock_cohere = MockReranker(fail=True)
-    mock_mistral = MockReranker(scores=[0.82, 0.61])
+    mock_provider = MockReranker(scores=[0.82, 0.61])
 
     cascade = CascadeReranker(
         jina_reranker=mock_jina,
         cohere_reranker=mock_cohere,
-        mistral_reranker=mock_mistral,
+        llm_reranker=mock_provider,
     )
     scores = cascade.score("Query", ["p1", "p2"])
     assert scores == [0.82, 0.61]
-    assert cascade.last_tier == "mistral"
+    assert cascade.last_tier == "llm"
 
 
 def test_cascade_reranker_heuristic_fallback():
     """Verify CascadeReranker falls back to token overlap when all three tiers fail."""
     mock_jina = MockReranker(fail=True)
     mock_cohere = MockReranker(fail=True)
-    mock_mistral = MockReranker(fail=True)
+    mock_provider = MockReranker(fail=True)
 
     cascade = CascadeReranker(
         jina_reranker=mock_jina,
         cohere_reranker=mock_cohere,
-        mistral_reranker=mock_mistral,
+        llm_reranker=mock_provider,
     )
     scores = cascade.score("photosynthesis process", [
         "Photosynthesis is the biological process used by plants.",

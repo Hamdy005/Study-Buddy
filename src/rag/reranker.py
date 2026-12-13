@@ -4,7 +4,7 @@ Reranker module for Study-Buddy RAG pipeline.
 Multi-Tier Cascade Architecture:
   1. Primary:    Jina AI Reranker API v2 (jina-reranker-v2-base-multilingual)
   2. Fallback 1: Cohere Rerank 3.5 (rerank-v3.5)
-  3. Fallback 2: Mistral Reranker Node (ministral-8b-latest + RERANKER_LLM_SYSTEM_PROMPT)
+  3. Fallback 2: LLM Reranker Node (Groq Qwen 3.8 27B + RERANKER_LLM_SYSTEM_PROMPT)
   4. Safety Net: Heuristic Token Overlap (failsafe)
 
 Local quantized model has been removed in favor of the resilient cloud cascade.
@@ -34,12 +34,19 @@ from src.rag.constants import (
     COHERE_RERANK_MULTILINGUAL_MODEL,
     JINA_RERANK_API_URL,
     JINA_RERANK_DEFAULT_MODEL,
-    MISTRAL_RERANK_DEFAULT_MODEL,
+    LLM_RERANK_DEFAULT_MODEL,
+    GROQ_RATE_LIMIT_FALLBACK_MODEL,
+    GEMINI_RATE_LIMIT_FALLBACK_MODELS,
     RERANKER_LLM_SYSTEM_PROMPT,
     RERANKER_MAX_LENGTH,
     RERANKER_MODEL,
     RERANKER_OVER_RETRIEVAL_FACTOR,
     reranker_user_message,
+)
+from src.rag.crag_llm import (
+    ainvoke_with_api_retries,
+    api_error_summary,
+    invoke_with_api_retries,
 )
 
 _RERANKER_MODEL = RERANKER_MODEL
@@ -192,16 +199,16 @@ class CohereReranker:
             return self._parse_results(resp.json(), len(texts))
 
 
-# ── Tier 3: Mistral Reranker Node ────────────────────────────────
-class MistralReranker:
-    """Tertiary Tier Fallback: Mistral scoring node using RERANKER_LLM_SYSTEM_PROMPT.
-    Default model: ministral-8b-latest (temperature=0.0 for calibrated scoring).
+# ── Tier 3: LLM Reranker Node ────────────────────────────────
+class LLMReranker:
+    """Tertiary Tier Fallback: LLM scoring node using RERANKER_LLM_SYSTEM_PROMPT.
+    Default model: Groq Qwen 3.8 27B (temperature=0.0 for calibrated scoring).
     """
 
     def __init__(
         self,
         llm: Any = None,
-        model_name: str = MISTRAL_RERANK_DEFAULT_MODEL,
+        model_name: str = LLM_RERANK_DEFAULT_MODEL,
         system_prompt: str = RERANKER_LLM_SYSTEM_PROMPT,
         temperature: float = 0.0,
     ):
@@ -214,25 +221,82 @@ class MistralReranker:
         if self.llm is not None:
             return self.llm
         try:
-            from langchain_mistralai import ChatMistralAI
-            api_key = os.getenv("MISTRAL_API_KEY")
-            if not api_key:
-                from src.config import Settings as GlobalSettings
-                api_key = getattr(GlobalSettings, "mistral_api_key", None)
-            if api_key:
-                self.llm = ChatMistralAI(
-                    model=self.model_name,
-                    mistral_api_key=api_key,
-                    temperature=self.temperature,
-                )
-                return self.llm
+            from src.rag.rag import get_chat_model
+            self.llm = get_chat_model(
+                model=self.model_name,
+                temperature=self.temperature,
+                max_tokens=512,
+                timeout=60,
+            )
+            return self.llm
         except Exception as exc:
-            logger.debug(f"Could not initialize ChatMistralAI directly ({exc}); falling back to LangChainLLM")
+            logger.debug(
+                "Could not initialize ChatOpenAI directly "
+                f"({api_error_summary(exc)}); falling back to LangChainLLM"
+            )
 
         from src.rag.crag_llm import LangChainLLM
 
         self.llm = LangChainLLM()
         return self.llm
+
+    def _rate_limit_fallback_sync(self, value: Any, index: int = 0) -> Any:
+        from src.rag.rag import (
+            get_chat_model,
+            get_summary_fallback_llm,
+            get_summary_llm,
+        )
+
+        if index == 0:
+            model = get_chat_model(
+                model=GROQ_RATE_LIMIT_FALLBACK_MODEL,
+                temperature=self.temperature,
+                max_tokens=512,
+                timeout=60,
+            )
+        elif index == 1:
+            model = get_summary_llm()
+        else:
+            model = get_summary_fallback_llm()
+        next_fallback = (
+            (lambda: self._rate_limit_fallback_sync(value, index + 1))
+            if index < len(GEMINI_RATE_LIMIT_FALLBACK_MODELS)
+            else None
+        )
+        return invoke_with_api_retries(
+            lambda: model.invoke(value),
+            operation=f"LLM reranker fallback {index + 1}",
+            rate_limit_fallback=next_fallback,
+        )
+
+    async def _rate_limit_fallback_async(self, value: Any, index: int = 0) -> Any:
+        from src.rag.rag import (
+            get_chat_model,
+            get_summary_fallback_llm,
+            get_summary_llm,
+        )
+
+        if index == 0:
+            model = get_chat_model(
+                model=GROQ_RATE_LIMIT_FALLBACK_MODEL,
+                temperature=self.temperature,
+                max_tokens=512,
+                timeout=60,
+            )
+        elif index == 1:
+            model = get_summary_llm()
+        else:
+            model = get_summary_fallback_llm()
+        next_fallback = (
+            (lambda: self._rate_limit_fallback_async(value, index + 1))
+            if index < len(GEMINI_RATE_LIMIT_FALLBACK_MODELS)
+            else None
+        )
+        return await ainvoke_with_api_retries(
+            lambda: model.ainvoke(value),
+            operation=f"LLM reranker fallback {index + 1}",
+            rate_limit_fallback=next_fallback,
+        )
 
     def _parse_llm_scores(self, raw_text: str, expected_len: int) -> list[float]:
         cleaned = raw_text.strip()
@@ -292,22 +356,37 @@ class MistralReranker:
 
         chat_model_getter = getattr(llm, "_get_chat_model", None)
         if callable(chat_model_getter):
-            try:
-                from langchain_core.messages import HumanMessage, SystemMessage
+            from langchain_core.messages import HumanMessage, SystemMessage
 
-                model = chat_model_getter()
-                res = model.invoke([SystemMessage(content=self.system_prompt), HumanMessage(content=user_msg)])
+            model = chat_model_getter()
+            messages = [SystemMessage(content=self.system_prompt), HumanMessage(content=user_msg)]
+            if hasattr(model, "invoke"):
+                res = invoke_with_api_retries(
+                    lambda: model.invoke(messages),
+                    operation="LLM reranker",
+                    rate_limit_fallback=lambda: self._rate_limit_fallback_sync(messages),
+                )
                 raw_text = getattr(res, "content", str(res))
-            except Exception:
-                raw_text = ""
         elif hasattr(llm, "invoke"):
-            try:
-                from langchain_core.messages import HumanMessage, SystemMessage
+            from langchain_core.messages import HumanMessage, SystemMessage
 
-                res = llm.invoke([SystemMessage(content=self.system_prompt), HumanMessage(content=user_msg)])
-                raw_text = getattr(res, "content", str(res))
-            except Exception:
-                raw_text = ""
+            messages = [SystemMessage(content=self.system_prompt), HumanMessage(content=user_msg)]
+            res = invoke_with_api_retries(
+                lambda: llm.invoke(messages),
+                operation="LLM reranker",
+                rate_limit_fallback=lambda: self._rate_limit_fallback_sync(messages),
+            )
+            raw_text = getattr(res, "content", str(res))
+        elif hasattr(llm, "ainvoke"):
+            import asyncio
+
+            raw_text = asyncio.run(
+                ainvoke_with_api_retries(
+                    lambda: llm.ainvoke(prompt),
+                    operation="LLM reranker",
+                    rate_limit_fallback=lambda: self._rate_limit_fallback_async(prompt),
+                )
+            )
 
         if not raw_text:
             import asyncio
@@ -315,13 +394,31 @@ class MistralReranker:
             try:
                 loop = asyncio.get_event_loop()
                 if loop.is_running():
-                    raw_text = asyncio.run(llm.ainvoke(prompt))
+                    raw_text = asyncio.run(
+                        ainvoke_with_api_retries(
+                            lambda: llm.ainvoke(prompt),
+                            operation="LLM reranker",
+                            rate_limit_fallback=lambda: self._rate_limit_fallback_async(prompt),
+                        )
+                    )
                 else:
-                    raw_text = loop.run_until_complete(llm.ainvoke(prompt))
+                    raw_text = loop.run_until_complete(
+                        ainvoke_with_api_retries(
+                            lambda: llm.ainvoke(prompt),
+                            operation="LLM reranker",
+                            rate_limit_fallback=lambda: self._rate_limit_fallback_async(prompt),
+                        )
+                    )
             except RuntimeError:
                 import asyncio
 
-                raw_text = asyncio.run(llm.ainvoke(prompt))
+                raw_text = asyncio.run(
+                    ainvoke_with_api_retries(
+                        lambda: llm.ainvoke(prompt),
+                        operation="LLM reranker",
+                        rate_limit_fallback=lambda: self._rate_limit_fallback_async(prompt),
+                    )
+                )
 
         return self._parse_llm_scores(raw_text, len(texts))
 
@@ -338,25 +435,30 @@ class MistralReranker:
         if hasattr(llm, "ainvoke"):
             chat_model_getter = getattr(llm, "_get_chat_model", None)
             if callable(chat_model_getter):
-                try:
-                    from langchain_core.messages import HumanMessage, SystemMessage
+                from langchain_core.messages import HumanMessage, SystemMessage
 
-                    model = chat_model_getter()
-                    if hasattr(model, "ainvoke"):
-                        res = await model.ainvoke([SystemMessage(content=self.system_prompt), HumanMessage(content=user_msg)])
-                        raw_text = getattr(res, "content", str(res))
-                    else:
-                        res = model.invoke([SystemMessage(content=self.system_prompt), HumanMessage(content=user_msg)])
-                        raw_text = getattr(res, "content", str(res))
-                except Exception:
-                    raw_text = await llm.ainvoke(prompt)
+                model = chat_model_getter()
+                messages = [SystemMessage(content=self.system_prompt), HumanMessage(content=user_msg)]
+                if hasattr(model, "ainvoke"):
+                    res = await ainvoke_with_api_retries(
+                        lambda: model.ainvoke(messages),
+                        operation="LLM reranker",
+                        rate_limit_fallback=lambda: self._rate_limit_fallback_async(messages),
+                    )
+                else:
+                    res = await asyncio.to_thread(
+                        invoke_with_api_retries,
+                        lambda: model.invoke(messages),
+                        operation="LLM reranker",
+                        rate_limit_fallback=lambda: self._rate_limit_fallback_sync(messages),
+                    )
+                raw_text = getattr(res, "content", str(res))
             else:
-                try:
-                    from langchain_core.messages import HumanMessage, SystemMessage
-                    res = await llm.ainvoke([SystemMessage(content=self.system_prompt), HumanMessage(content=user_msg)])
-                    raw_text = getattr(res, "content", str(res))
-                except Exception:
-                    raw_text = await llm.ainvoke(prompt)
+                raw_text = await ainvoke_with_api_retries(
+                    lambda: llm.ainvoke(prompt),
+                    operation="LLM reranker",
+                    rate_limit_fallback=lambda: self._rate_limit_fallback_async(prompt),
+                )
         else:
             import asyncio
 
@@ -365,15 +467,12 @@ class MistralReranker:
         return self._parse_llm_scores(raw_text, len(texts))
 
 
-LLMReranker = MistralReranker
-
-
 # ── Multi-Tier Cascade Reranker Coordinator ───────────────────────
 class CascadeReranker:
     """Production Multi-Tier Reranker Cascade:
     1. Primary:    Jina AI Reranker API v2 (jina-reranker-v2-base-multilingual)
     2. Fallback 1: Cohere Rerank 3.5 (rerank-v3.5)
-    3. Fallback 2: Mistral Reranker Node (ministral-8b-latest + RERANKER_LLM_SYSTEM_PROMPT)
+    3. Fallback 2: LLM Reranker Node (Groq Qwen 3.8 27B + RERANKER_LLM_SYSTEM_PROMPT)
     4. Safety Net: Heuristic Token Overlap (failsafe)
     """
 
@@ -383,7 +482,6 @@ class CascadeReranker:
         llm: Any = None,
         jina_reranker: Reranker | None = None,
         cohere_reranker: Reranker | None = None,
-        mistral_reranker: Reranker | None = None,
         llm_reranker: Reranker | None = None,
     ):
         from src.rag.config import default_settings, settings as global_settings
@@ -394,12 +492,11 @@ class CascadeReranker:
         cohere_key = getattr(cfg, "COHERE_API_KEY", None) or os.getenv("COHERE_API_KEY")
         jina_model = getattr(cfg, "JINA_RERANK_MODEL", JINA_RERANK_DEFAULT_MODEL)
         cohere_model = getattr(cfg, "COHERE_RERANK_MODEL", COHERE_RERANK_DEFAULT_MODEL)
-        mistral_model = getattr(cfg, "MISTRAL_RERANK_MODEL", MISTRAL_RERANK_DEFAULT_MODEL)
+        llm_model = getattr(cfg, "LLM_RERANK_MODEL", LLM_RERANK_DEFAULT_MODEL)
 
         self.jina_reranker = jina_reranker or JinaAPIReranker(api_key=jina_key, model_name=jina_model)
         self.cohere_reranker = cohere_reranker or CohereReranker(api_key=cohere_key, model_name=cohere_model)
-        self.mistral_reranker = mistral_reranker or llm_reranker or MistralReranker(llm=llm, model_name=mistral_model)
-        self.llm_reranker = self.mistral_reranker
+        self.llm_reranker = llm_reranker or LLMReranker(llm=llm, model_name=llm_model)
         self.last_tier: str = "none"
 
     def score(self, query: str, texts: list[str]) -> list[float]:
@@ -426,14 +523,16 @@ class CascadeReranker:
         except Exception as exc:
             logger.warning(f"[CascadeReranker] Tier 2 (Cohere 3.5) failed: {exc}")
 
-        # Tier 3: Mistral Reranker Node
+        # Tier 3: LLM Reranker Node
         try:
-            scores = self.mistral_reranker.score(query, texts)
+            scores = self.llm_reranker.score(query, texts)
             if scores and len(scores) == len(texts):
-                self.last_tier = "mistral"
+                self.last_tier = "llm"
                 return scores
         except Exception as exc:
-            logger.warning(f"[CascadeReranker] Tier 3 (Mistral) failed: {exc}")
+            logger.warning(
+                f"[CascadeReranker] Tier 3 (LLM) failed: {api_error_summary(exc)}"
+            )
 
         # Tier 4: Failsafe Token Overlap
         logger.warning("[CascadeReranker] All 3 tiers failed; falling back to token overlap heuristic.")
@@ -472,18 +571,20 @@ class CascadeReranker:
         except Exception as exc:
             logger.warning(f"[CascadeReranker] Tier 2 (Cohere 3.5) async failed: {exc}")
 
-        # Tier 3: Mistral Reranker Node
+        # Tier 3: LLM Reranker Node
         try:
-            if hasattr(self.mistral_reranker, "score_async"):
-                scores = await self.mistral_reranker.score_async(query, texts)
+            if hasattr(self.llm_reranker, "score_async"):
+                scores = await self.llm_reranker.score_async(query, texts)
             else:
                 import asyncio
-                scores = await asyncio.to_thread(self.mistral_reranker.score, query, texts)
+                scores = await asyncio.to_thread(self.llm_reranker.score, query, texts)
             if scores and len(scores) == len(texts):
-                self.last_tier = "mistral"
+                self.last_tier = "llm"
                 return scores
         except Exception as exc:
-            logger.warning(f"[CascadeReranker] Tier 3 (Mistral) async failed: {exc}")
+            logger.warning(
+                f"[CascadeReranker] Tier 3 (LLM) async failed: {api_error_summary(exc)}"
+            )
 
         # Tier 4: Failsafe Token Overlap
         logger.warning("[CascadeReranker] All 3 tiers failed; falling back to token overlap heuristic.")
@@ -543,8 +644,8 @@ _get_reranker = get_reranker
 
 
 def warmup_reranker():
-    """No-op warmup: local models removed in favor of remote API cascade (Jina -> Cohere -> Mistral)."""
-    logger.debug("Reranker warmup: using API cascade (Jina v2 -> Cohere 3.5 -> Mistral). Ready.")
+    """No-op warmup: local models removed in favor of remote API cascade (Jina -> Cohere -> LLM)."""
+    logger.debug("Reranker warmup: using API cascade (Jina v2 -> Cohere 3.5 -> LLM). Ready.")
 
 
 def _score_pairs_batch(pairs: list[list[str]]) -> list[float]:

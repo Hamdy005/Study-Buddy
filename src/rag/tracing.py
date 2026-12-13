@@ -239,7 +239,7 @@ def _estimate_cost(
           Treated as request-based free tier -> cost is $0.00.
       If daily requests > 1000:
           Converts to token-based method -> cost computed via _COST_PER_1K.
-    - For non-Gemini models (e.g. ministral-8b-latest):
+    - For non-Gemini models (e.g. qwen/qwen3.8-27b):
       Always token-based.
     """
     rates = _COST_PER_1K.get(model, (0.0, 0.0))

@@ -210,12 +210,13 @@ The pipeline processes user queries through three distinct pathways:
 
 ## 5. Model Architecture & Tier Assignment
 
-CRAG employs a high-efficiency 8B / 14B split tailored to the specific latency and reasoning requirements of each graph node, powered directly by Mistral AI:
+Every CRAG graph node uses Groq Qwen 3.8 27B as its primary model. On a provider HTTP 429, it switches immediately without applying our jitter backoff. The per-call order is Qwen 3.8 27B → GPT OSS 20B → Gemini 3.5 Flash Lite → Gemini 3.1 Flash Lite. Each new call starts again with Qwen, so it regains priority as soon as Groq accepts requests:
 
 | Node / Role | Model Tier | Why |
 | :--- | :--- | :--- |
-| **triage, reply_chitchat, reply_refusal, router** (re-query formatting) | `ministral-8b-latest` | Fast, lightweight classification calls where low latency (<1s) matters more than heavy parameter capacity. |
-| **tool_selector** (agentic tool routing in router/retrieve), **evaluator**, **generate**, **fallback** | `ministral-14b-latest` | 14-billion parameter reasoning model with native tool-calling, Pydantic structured output, and high-fidelity cited generation. |
+| **triage, reply_chitchat, reply_refusal, router** (re-query formatting) | `qwen/qwen3.8-27b` | Fast classification and query formulation. |
+| **tool_selector**, **evaluator**, **generate** | `qwen/qwen3.8-27b` | Tool selection, structured context evaluation, and cited answer generation. |
+| **fallback** | `qwen/qwen3.8-27b` | CRAG retrieval fallback node, using the primary model. |
 
 ---
 
@@ -240,13 +241,15 @@ All runtime thresholds and parameters are defined in `src/rag/constants.py` and 
 | `TOOL_TIMEOUT_RETRY1_EMPTY_S` | `16.0` | Escalated tool timeout on retry 1 when context pool is empty. |
 | `TOOL_TIMEOUT_RETRY2_EMPTY_S` | `25.0` | Escalated tool timeout on retry 2 when context pool remains empty. |
 | `MAX_SUBQUERIES` | `3` | Upper bound on sub-queries generated for complex multi-part questions. |
-| `TRIAGE_MODEL` | `ministral-8b-latest` | Fast classifier for intent triage and canned chitchat/refusal. |
-| `ROUTER_MODEL` | `ministral-8b-latest` | Fast model for router re-query keyword formulation. |
-| `TOOL_SELECTOR_MODEL`| `ministral-14b-latest` | Mistral 14B for high-fidelity agentic tool selection. |
-| `EVALUATOR_MODEL` | `ministral-14b-latest` | Mistral 14B for structured context evaluation. |
-| `GENERATOR_MODEL` | `ministral-14b-latest` | Mistral 14B for rigorous educational answer generation. |
-| `FALLBACK_MODEL` | `ministral-14b-latest` | Mistral 14B for graceful fallback answer generation. |
+| `TRIAGE_MODEL` | `qwen/qwen3.8-27b` | Intent triage and canned chitchat/refusal. |
+| `ROUTER_MODEL` | `qwen/qwen3.8-27b` | Query formulation for retrieval. |
+| `TOOL_SELECTOR_MODEL`| `qwen/qwen3.8-27b` | Agentic tool selection. |
+| `EVALUATOR_MODEL` | `qwen/qwen3.8-27b` | Structured context evaluation. |
+| `GENERATOR_MODEL` | `qwen/qwen3.8-27b` | Educational answer generation. |
+| `FALLBACK_MODEL` | `qwen/qwen3.8-27b` | CRAG retrieval fallback node. |
 | `RERANKER_MODEL` | `jina-reranker-v2-base-multilingual` | Via Jina API Key (Tier 1 cascade). |
+
+The provider-level HTTP 429 backup model is `openai/gpt-oss-20b`; it is separate from `FALLBACK_MODEL`.
 
 ---
 

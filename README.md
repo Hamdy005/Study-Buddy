@@ -50,7 +50,7 @@ Custom authentication workflows (email verification links, password reset tokens
 - Exportable to PDF.
 
 ### 💬 Multi-Session RAG Chatbot
-- Powered by Mistral AI's **Ministral 8B** (`ministral-8b-latest`).
+- Powered by Groq Qwen 3.8 27B (`qwen/qwen3.8-27b`).
 - Multi-session conversation management with persistent chat history.
 - Context-aware RAG querying over uploaded PDF/URL chunks.
 - Auto-generated chat titles based on session context.
@@ -73,7 +73,7 @@ Custom authentication workflows (email verification links, password reset tokens
 | **Database & Vector Store** | Supabase | PostgreSQL + `pgvector` |
 | **Cloud Asset Storage** | Cloudinary | CDN-hosted PDF & media uploads |
 | **Transactional Email** | Resend | Signup verification & password reset |
-| **RAG Chatbot Model** | Mistral AI (`ministral-8b-latest`) | High-performance 8B edge LLM |
+| **RAG Chatbot Model** | Groq (`qwen/qwen3.8-27b`) | HTTP 429 failover order: GPT OSS 20B, Gemini 3.5 Flash Lite, Gemini 3.1 Flash Lite |
 | **Summary Model** | Google Gemini (`gemini-3.5-flash-lite`) | Fallback: `gemini-3.1-flash-lite` |
 | **Quiz Model** | Google Gemini (`gemini-3.5-flash-lite`) | Fallback: `gemini-3.1-flash-lite` |
 | **Text Embeddings** | HuggingFace / SentenceTransformers | `paraphrase-multilingual-MiniLM-L12-v2` |

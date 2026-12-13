@@ -51,7 +51,17 @@ from src.rag.constants import (
     generate_user_message,
     fallback_user_message,
 )
-from src.rag.crag_llm import LLM, LangChainLLM
+from src.rag.crag_llm import (
+    LLM,
+    LangChainLLM,
+    ainvoke_with_api_retries,
+    api_error_summary,
+)
+from src.rag.constants import (
+    DEFAULT_FALLBACK_MODEL,
+    GROQ_DEFAULT_MODEL,
+    GROQ_RATE_LIMIT_FALLBACK_MODEL,
+)
 from src.rag.reranker import Reranker, JinaReranker, CascadeReranker
 from src.rag.schemas import (
     Chunk,
@@ -183,7 +193,32 @@ async def _run_langchain_tool_selector(
             )),
             HumanMessage(content=f'User query to research: "{query}"\n{topic_info}{history_info}'),
         ]
-        resp = await llm_with_tools.ainvoke(messages)
+        async def call_rate_limit_fallback(index: int = 0):
+            if index == 0:
+                fallback_llm = get_rag_router_llm(
+                    model=GROQ_RATE_LIMIT_FALLBACK_MODEL
+                )
+            elif index == 1:
+                fallback_llm = get_summary_llm()
+            else:
+                from src.rag.rag import get_summary_fallback_llm
+
+                fallback_llm = get_summary_fallback_llm()
+            fallback_call = fallback_llm.bind_tools(tools)
+            next_fallback = (
+                (lambda: call_rate_limit_fallback(index + 1)) if index < 2 else None
+            )
+            return await ainvoke_with_api_retries(
+                lambda: fallback_call.ainvoke(messages),
+                operation=f"CRAG tool selector fallback {index + 1}",
+                rate_limit_fallback=next_fallback,
+            )
+
+        resp = await ainvoke_with_api_retries(
+            lambda: llm_with_tools.ainvoke(messages),
+            operation="CRAG tool selector",
+            rate_limit_fallback=lambda: call_rate_limit_fallback(0),
+        )
         tool_calls = getattr(resp, "tool_calls", []) or []
 
         for call in tool_calls:
@@ -205,7 +240,10 @@ async def _run_langchain_tool_selector(
                     tool_queries["arxiv"] = sub_query
 
     except Exception as exc:
-        logger.debug(f"[router] Automatic LangChain tool selector skipped or failed: {exc}")
+        logger.debug(
+            "[router] Automatic LangChain tool selector skipped or failed: "
+            f"{api_error_summary(exc)}"
+        )
 
     # Fallback if no external tools selected for a topic
     if not selected_sources and not material_id:
@@ -363,22 +401,16 @@ def create_triage_node(
                 llm_instance.ainvoke_structured(prompt, TriageOutput),
                 timeout=cfg.TRIAGE_TIMEOUT_S,
             )
-        except Exception as first_exc:
-            err1 = f"{type(first_exc).__name__}: {first_exc}" if str(first_exc) else type(first_exc).__name__
-            logger.warning(f"[triage] Tier 1 attempt 1 failed ({err1}). Retrying once...")
-            try:
-                output = await asyncio.wait_for(
-                    llm_instance.ainvoke_structured(prompt, TriageOutput),
-                    timeout=cfg.TRIAGE_TIMEOUT_S,
-                )
-            except Exception as second_exc:
-                err2 = f"{type(second_exc).__name__}: {second_exc}" if str(second_exc) else type(second_exc).__name__
-                logger.warning(f"[triage] Tier 1 attempt 2 failed ({err2}). Failing toward complex pipeline.")
-                output = TriageOutput.model_construct(
-                    intent="complex",
-                    unsafe_type="none",
-                    sub_questions=[original_q],
-                )
+        except Exception as exc:
+            logger.warning(
+                f"[triage] Tier 1 failed ({api_error_summary(exc)}). "
+                "Failing toward complex pipeline."
+            )
+            output = TriageOutput.model_construct(
+                intent="complex",
+                unsafe_type="none",
+                sub_questions=[original_q],
+            )
 
         if output.intent == "complex" and output.sub_questions == ["complex study query"]:
             output = TriageOutput.model_construct(
@@ -398,7 +430,7 @@ def create_triage_node(
         tracer: ChatTracer | None = state.get("tracer")
         if tracer:
             tracer.log_llm_call(
-                model=getattr(llm_instance, "model_name", None) or "ministral-8b-latest",
+                model=getattr(llm_instance, "model_name", None) or GROQ_DEFAULT_MODEL,
                 prompt_text=prompt,
                 model_settings={"temperature": 0.0},
                 usage=getattr(llm_instance, "last_usage", None),
@@ -603,7 +635,7 @@ def create_router_node(
                 selector_model = (
                     getattr(tool_selector_llm, "model_name", None)
                     or getattr(tool_selector_llm, "model", None)
-                    or getattr(cfg, "TOOL_SELECTOR_MODEL", "mistral-medium-latest")
+                    or getattr(cfg, "TOOL_SELECTOR_MODEL", GROQ_DEFAULT_MODEL)
                 )
                 if tracer:
                     tracer.log_llm_call(
@@ -732,7 +764,8 @@ def create_router_node(
                     new_search_query = new_search_query[:300].rstrip()
         except Exception as exc:
             logger.warning(
-                f"[router] Router query-rewrite LLM failed ({exc}). Using missing/original fallback."
+                "[router] Router query-rewrite LLM failed "
+                f"({api_error_summary(exc)}). Using missing/original fallback."
             )
             if intent == "simple":
                 clean = re.sub(r"\b(what|is|are|the|explain|how|why|tell|me|about|can|you|define|describe|does)\b", "", original_q, flags=re.IGNORECASE)
@@ -1272,7 +1305,8 @@ def create_evaluator_node(
             evaluator_output = await llm_instance.ainvoke_structured(prompt, EvaluatorOutput)
         except Exception as exc:
             logger.warning(
-                f"[evaluator] Evaluator LLM failed ({exc}). Falling back to safe default: ambiguous, bad_query."
+                "[evaluator] Evaluator LLM failed "
+                f"({api_error_summary(exc)}). Falling back to safe default: ambiguous, bad_query."
             )
 
         if evaluator_output is None:
@@ -1297,7 +1331,7 @@ def create_evaluator_node(
         latency_ms = (time.perf_counter() - t0) * 1000
         if tracer:
             tracer.log_llm_call(
-                model=getattr(llm_instance, "model_name", None) or "ministral-14b-latest",
+                model=getattr(llm_instance, "model_name", None) or GROQ_DEFAULT_MODEL,
                 prompt_text=prompt,
                 model_settings={"temperature": 0.0},
                 usage=getattr(llm_instance, "last_usage", None),
@@ -1494,55 +1528,38 @@ def create_generate_node(
         prompt = f"{GENERATE_SYSTEM_PROMPT}\n\n{user_msg}"
 
         queue: Any = state.get("token_queue")
-        max_gen_retries = 4
-        backoff_delays = [3.0, 6.0, 10.0, 15.0]
         answer = ""
         # Enforce token budget to prevent verbose essay-style answers that hurt faithfulness
         gen_max_tokens = GENERATE_MAX_TOKENS
 
-        for attempt in range(max_gen_retries + 1):
+        if queue is not None and hasattr(llm_instance, "astream"):
+            answer_parts = []
             try:
-                if queue is not None and hasattr(llm_instance, "astream"):
-                    answer_parts = []
-                    try:
-                        stream_iter = llm_instance.astream(prompt, max_tokens=gen_max_tokens)
-                    except TypeError:
-                        stream_iter = llm_instance.astream(prompt)
-                    async for tok in stream_iter:
-                        if tok:
-                            answer_parts.append(tok)
-                            await queue.put(tok)
-                            await asyncio.sleep(0)
-                    answer = "".join(answer_parts)
-                    await queue.put(None)
-                else:
-                    try:
-                        answer = await llm_instance.ainvoke(prompt, max_tokens=gen_max_tokens)
-                    except TypeError:
-                        answer = await llm_instance.ainvoke(prompt)
-                    if queue is not None:
-                        await queue.put(answer)
-                        await queue.put(None)
-                break
-            except Exception as e:
-                err_msg = str(e).lower()
-                is_rate_limit = any(term in err_msg for term in ("429", "rate limit", "rate_limited", "too many requests"))
-                if is_rate_limit and attempt < max_gen_retries:
-                    delay = backoff_delays[min(attempt, len(backoff_delays) - 1)]
-                    logger.warning(
-                        f"[generate] Generator LLM hit rate limit (429) on attempt {attempt + 1}/{max_gen_retries + 1}. "
-                        f"Sleeping {delay}s before retry..."
-                    )
-                    await asyncio.sleep(delay)
-                else:
-                    raise
+                stream_iter = llm_instance.astream(prompt, max_tokens=gen_max_tokens)
+            except TypeError:
+                stream_iter = llm_instance.astream(prompt)
+            async for tok in stream_iter:
+                if tok:
+                    answer_parts.append(tok)
+                    await queue.put(tok)
+                    await asyncio.sleep(0)
+            answer = "".join(answer_parts)
+            await queue.put(None)
+        else:
+            try:
+                answer = await llm_instance.ainvoke(prompt, max_tokens=gen_max_tokens)
+            except TypeError:
+                answer = await llm_instance.ainvoke(prompt)
+            if queue is not None:
+                await queue.put(answer)
+                await queue.put(None)
 
         deduped_citations = list(dict.fromkeys(citations))
 
         latency_ms = (time.perf_counter() - t0) * 1000
         if tracer:
             tracer.log_llm_call(
-                model=getattr(llm_instance, "model_name", None) or "ministral-14b-latest",
+                model=getattr(llm_instance, "model_name", None) or GROQ_DEFAULT_MODEL,
                 prompt_text=prompt,
                 model_settings={"temperature": 0.0},
                 usage=getattr(llm_instance, "last_usage", None),
@@ -1683,7 +1700,10 @@ def create_fallback_node(
         latency_ms = (time.perf_counter() - t0) * 1000
         if tracer:
             tracer.log_llm_call(
-                model=getattr(llm_instance, "model_name", None) or "ministral-8b-latest",
+                model=(
+                    getattr(llm_instance, "model_name", None)
+                    or (GROQ_DEFAULT_MODEL if is_normal else DEFAULT_FALLBACK_MODEL)
+                ),
                 prompt_text=prompt,
                 model_settings={"temperature": 0.3 if is_normal else 0.2},
                 usage=getattr(llm_instance, "last_usage", None),

@@ -116,7 +116,7 @@ async def generate_pipeline_responses(dataset_items: list[dict]) -> list[dict]:
                 "actual_pipeline_path": "failed",
             })
 
-        # Inter-query throttling delay to prevent burst rate limits on Mistral / LLM APIs
+        # Inter-query throttling delay to prevent burst rate limits on LLM / LLM APIs
         if i < total:
             await asyncio.sleep(3.0)
 

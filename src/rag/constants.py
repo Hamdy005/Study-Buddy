@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Final, Literal
+import threading
+from typing import Final, Literal, Any
 
 # ── Embeddings & Batching ──────────────────────────────
 EMBEDDING_DIM = 384
@@ -44,7 +45,7 @@ WIKI_DOC_CONTENT_CHARS_SUMMARY = 5000
 DUCKDUCKGO_DOC_CONTENT_CHARS_SUMMARY = 5000
 ARXIV_DOC_CONTENT_CHARS_SUMMARY = 7000
 
-# Chatbot limits (Ministral 8B / fast chat turns — lean context)
+# Chatbot limits for fast chat turns — lean context
 WIKI_DOC_CONTENT_CHARS_MAX = 2000
 DUCKDUCKGO_DOC_CONTENT_CHARS_MAX = 2500
 ARXIV_DOC_CONTENT_CHARS_MAX = 3000
@@ -61,6 +62,15 @@ WIKI_TIMEOUT_SECONDS = 4.0
 # ── RAG & Memory Configuration ──────────────────────────
 MEMORY_WINDOW_SIZE = 8                  # Number of previous conversation turns preserved in memory window
 TOP_K_CHUNKS = 4                         # Number of top relevant material chunks retrieved for context
+
+# ── LLM provider defaults ────────────────────────────────
+GROQ_API_BASE_URL: Final[str] = "https://api.groq.com/openai/v1"
+GROQ_DEFAULT_MODEL: Final[str] = "qwen/qwen3.8-27b"
+GROQ_RATE_LIMIT_FALLBACK_MODEL: Final[str] = "openai/gpt-oss-20b"
+GEMINI_RATE_LIMIT_FALLBACK_MODELS: Final[tuple[str, ...]] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+)
 
 # ── Observability & Tracing Configuration (LangSmith) ────
 DEFAULT_LANGSMITH_PROJECT = "study-buddy"
@@ -80,7 +90,6 @@ GEMINI_MODELS = {
 # Cost table (USD per 1 000 tokens)
 COST_PER_1K: dict[str, tuple[float, float]] = {
     # model_name            : (input_usd, output_usd)
-    "ministral-8b-latest"   : (0.0001,   0.0001),
     "gemini-3.5-flash-lite" : (0.000075, 0.0003),
     "gemini-3.1-flash-lite" : (0.000075, 0.0003),
 }
@@ -158,20 +167,34 @@ CHAT_TITLE_PROMPT_TEMPLATE = (
 # ── CRAG (Corrective RAG) Pipeline Constants ────────────────────
 from typing import Final, Literal
 
+# ── LLM API retry policy ────────────────────────────────────
+# HTTP retries are independent of the CRAG retrieval retry count in Settings.
+API_MAX_RETRIES: Final[int] = 3
+# Disable SDK retries so the retry policy in crag_llm is the sole retry layer.
+LLM_SDK_MAX_RETRIES: Final[int] = 0
+API_BACKOFF_SECONDS: Final[tuple[float, ...]] = (2.0, 4.0, 8.0)
+API_RETRY_JITTER_FACTOR: Final[float] = 0.25
+API_RETRY_JITTER_MAX_SECONDS: Final[float] = 1.0
+TRANSIENT_HTTP_STATUSES: Final[frozenset[int]] = frozenset({408, 429, 500, 502, 503, 504})
+_RETRY_LOCK_NAME: Final[str] = "provider:api:retry-lock"
+_RETRY_LOCK_TIMEOUT_SECONDS: Final[int] = 300
+_RETRY_LOCK_POLL_SECONDS: Final[float] = 0.1
+_LOCAL_RETRY_LOCK = threading.Lock()
+
 SourceType = Literal["supabase", "wikipedia", "arxiv", "web"]
 VerdictType = Literal["correct", "ambiguous", "incorrect"]
 CauseType = Literal["bad_query", "not_in_source", "none"]
 
 # Unified model defaults
-DEFAULT_LLM_MODEL: Final[str] = "ministral-14b-latest"
-DEFAULT_TRIAGE_MODEL: Final[str] = "ministral-8b-latest"
-DEFAULT_ROUTER_MODEL: Final[str] = "ministral-8b-latest"
-DEFAULT_TOOL_SELECTOR_MODEL: Final[str] = "ministral-14b-latest"
-DEFAULT_EVALUATOR_MODEL: Final[str] = "ministral-14b-latest"
-DEFAULT_GENERATOR_MODEL: Final[str] = "ministral-14b-latest"
-DEFAULT_FALLBACK_MODEL: Final[str] = "ministral-14b-latest"
+DEFAULT_LLM_MODEL: Final[str] = GROQ_DEFAULT_MODEL
+DEFAULT_TRIAGE_MODEL: Final[str] = GROQ_DEFAULT_MODEL
+DEFAULT_ROUTER_MODEL: Final[str] = GROQ_DEFAULT_MODEL
+DEFAULT_TOOL_SELECTOR_MODEL: Final[str] = GROQ_DEFAULT_MODEL
+DEFAULT_EVALUATOR_MODEL: Final[str] = GROQ_DEFAULT_MODEL
+DEFAULT_GENERATOR_MODEL: Final[str] = GROQ_DEFAULT_MODEL
+DEFAULT_FALLBACK_MODEL: Final[str] = GROQ_DEFAULT_MODEL
 DEFAULT_RERANKER_MODEL: Final[str] = JINA_RERANK_DEFAULT_MODEL
-MISTRAL_RERANK_DEFAULT_MODEL: Final[str] = "ministral-14b-latest"
+LLM_RERANK_DEFAULT_MODEL: Final[str] = GROQ_DEFAULT_MODEL
 
 # Unified retrieval and reranking constants
 DEFAULT_MAX_RETRIES: Final[int] = 2

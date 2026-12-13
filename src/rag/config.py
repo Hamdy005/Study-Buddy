@@ -72,7 +72,7 @@ class Settings(BaseSettings):
     SUPABASE_URL: str | None = None
     SUPABASE_KEY: str | None = None
     OPENAI_API_KEY: str | None = None
-    MISTRAL_API_KEY: str | None = None
+    GROQ_API_KEY: str | None = None
     GEMINI_API_KEY: str | None = None
     JINA_API_KEY: str | None = None
     COHERE_API_KEY: str | None = None
@@ -87,7 +87,7 @@ class Settings(BaseSettings):
     RERANKER_MODEL: str = "jina-reranker-v2-base-multilingual"
     JINA_RERANK_MODEL: str = "jina-reranker-v2-base-multilingual"
     COHERE_RERANK_MODEL: str = "rerank-v3.5"
-    MISTRAL_RERANK_MODEL: str = "ministral-8b-latest"
+    LLM_RERANK_MODEL: str = DEFAULT_FALLBACK_MODEL
 
     @field_validator("RERANK_WINDOW")
     @classmethod

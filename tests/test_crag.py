@@ -1136,13 +1136,13 @@ def test_triage_tier1_failure_handling():
             self.calls += 1
             raise ValueError("Parse failed")
 
-    # Two parse failures -> complex with [original_q]
+    # A non-transient parse failure does not trigger an API retry; use complex fallback.
     failing_llm = FailingLLM()
     triage_node = create_triage_node(llm=failing_llm, settings=cfg)
     res = asyncio.run(triage_node({"original_q": "what is a pointer"}))
     assert res["intent"] == "complex"
     assert res["sub_questions"] == ["what is a pointer"]
-    assert failing_llm.calls == 2
+    assert failing_llm.calls == 1
 
     # Timeout -> same
     class TimeoutLLM:

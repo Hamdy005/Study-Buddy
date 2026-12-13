@@ -17,6 +17,12 @@ except ImportError:
 from langchain_community.utilities import WikipediaAPIWrapper, ArxivAPIWrapper
 from langchain_core.tools import StructuredTool
 from src.rag.tracing import ChatTracer, record_gemini_request
+from src.rag.crag_llm import (
+    astream_with_api_retries,
+    api_error_status,
+    api_error_summary,
+    invoke_with_api_retries,
+)
 from langchain_core.messages import SystemMessage, HumanMessage
 
 from langchain_huggingface import HuggingFaceEmbeddings
@@ -25,7 +31,7 @@ from langchain.memory import ConversationBufferMemory, ConversationBufferWindowM
 from langchain_core.retrievers import BaseRetriever
 from langchain_core.documents import Document
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_mistralai import ChatMistralAI
+from langchain_openai import ChatOpenAI
 
 from src.config import settings
 from src.database import get_supabase
@@ -50,6 +56,10 @@ from .constants import (
     VECTOR_SEARCH_WEIGHT,
     BM25_SEARCH_WEIGHT,
     DEFAULT_RETRIEVAL_TOOL,
+    GROQ_API_BASE_URL,
+    GROQ_DEFAULT_MODEL,
+    GROQ_RATE_LIMIT_FALLBACK_MODEL,
+    LLM_SDK_MAX_RETRIES,
 )
 from .ensemble import get_ensemble_retriever
 from .reranker import rerank_dicts
@@ -274,70 +284,31 @@ async def similarity_search_async(query: str, material_id: str, k: int = 5, trac
     return ranked
 
 
-def _configure_mistral_ssl() -> None:
-    """Ensure Mistral SSL context loads system and local proxy CA certificates if available."""
-    try:
-        import langchain_mistralai.chat_models as _mistral_module
-        if hasattr(_mistral_module, "global_ssl_context"):
-            for cert_path in [
-                os.environ.get("SSL_CERT_FILE"),
-                "/etc/ssl/certs/ca-certificates.crt",
-                "/etc/pki/tls/certs/ca-bundle.crt",
-            ]:
-                if cert_path and os.path.exists(cert_path):
-                    try:
-                        _mistral_module.global_ssl_context.load_verify_locations(cert_path)
-                    except Exception:
-                        pass
-    except Exception:
-        pass
-
-
-def get_mistral_model(
-    model: str = "ministral-8b-latest",
+def get_chat_model(
+    model: str = GROQ_DEFAULT_MODEL,
     temperature: float = 0.3,
     max_tokens: int = 3500,
     timeout: int = 120,
-    max_retries: int = 5,
 ):
-    """
-    Constructs a chat model for the requested Mistral model tier via direct Mistral AI:
-      - ministral-8b: Fast classification / triage / routing calls.
-      - mistral-medium / Mistral Medium 3.5: Tool selector, Evaluator, and Fallback.
-      - mistral-large / Mistral Large 4: High-quality Generator.
-    """
-    mistral_key = os.environ.get("MISTRAL_API_KEY")
-    if not mistral_key:
-        raise ValueError("MISTRAL_API_KEY is not configured in config.env.")
-
-    normalized = model.lower().strip()
-    if "14b" in normalized:
-        direct_model = "ministral-14b-latest"
-    elif "ministral" in normalized or "8b" in normalized:
-        direct_model = "ministral-8b-latest"
-    elif "medium" in normalized:
-        direct_model = "mistral-medium-latest"
-    elif "large" in normalized:
-        direct_model = "mistral-large-latest"
-    else:
-        direct_model = model
-
-    _configure_mistral_ssl()
-
-    return ChatMistralAI(
-        model=direct_model,
-        api_key=mistral_key,
+    """Construct a chat model through Groq's OpenAI-compatible API."""
+    api_key = os.environ.get("GROQ_API_KEY")
+    if not api_key:
+        raise ValueError("GROQ_API_KEY is not configured in config.env.")
+    return ChatOpenAI(
+        model=model,
+        api_key=api_key,
+        base_url=GROQ_API_BASE_URL,
         temperature=temperature,
         max_tokens=max_tokens,
         timeout=timeout,
-        max_retries=max_retries,
+        max_retries=LLM_SDK_MAX_RETRIES,
     )
 
 
-def get_llm(model: str = "ministral-8b-latest"):
-    """RAG Chatbot LLM — defaults to Ministral 8B, configurable for other tiers."""
+def get_llm(model: str = GROQ_DEFAULT_MODEL):
+    """RAG chatbot LLM, defaulting to Groq Qwen 3.8 27B."""
     logger.info(f"Initializing RAG Chatbot LLM with model: {model}")
-    return get_mistral_model(
+    return get_chat_model(
         model=model,
         temperature=0.3,
         max_tokens=3500,
@@ -345,39 +316,28 @@ def get_llm(model: str = "ministral-8b-latest"):
     )
 
 
-def get_rag_router_llm(model: str = "mistral-medium-latest"):
-    """RAG-chatbot agentic tool-routing LLM — Mistral Medium 3.5.
-
-    Uses Mistral Medium 3.5 for reasoning and high-fidelity tool selection.
-    """
+def get_rag_router_llm(model: str = GROQ_DEFAULT_MODEL):
+    """RAG chatbot agentic tool-routing LLM."""
     logger.info(f"Initializing RAG router tool-selector LLM with model: {model}")
-    return get_mistral_model(
+    return get_chat_model(
         model=model,
         temperature=0.1,   # Lower temperature for deterministic tool selection
         max_tokens=512,    # Router only needs to emit tool_calls, not long text
         timeout=30,
-        max_retries=2,
     )
 
 
 def get_rag_fallback_llm():
-    """RAG Chatbot fallback LLM — Mistral AI ministral-3b-latest (or ministral-8b-latest).
-
-    Used when the primary call needs a fallback. Stays 100% within the Ministral
-    family — no Gemini model is involved in the chatbot path.
-    """
-    mistral_key = os.environ.get("MISTRAL_API_KEY")
-    if not mistral_key:
-        raise ValueError("MISTRAL_API_KEY is not configured in config.env.")
-    _configure_mistral_ssl()
-    logger.info("Initializing RAG Chatbot fallback LLM with Mistral AI model: ministral-3b-latest")
-    return ChatMistralAI(
-        model="ministral-3b-latest",
-        api_key=mistral_key,
+    """Secondary model used by chatbot fallbacks and rate-limit failover."""
+    logger.info(
+        "Initializing chatbot secondary LLM with model: "
+        f"{GROQ_RATE_LIMIT_FALLBACK_MODEL}"
+    )
+    return get_chat_model(
+        model=GROQ_RATE_LIMIT_FALLBACK_MODEL,
         temperature=0.3,
         max_tokens=3500,
         timeout=120,
-        max_retries=3,
     )
 
 
@@ -393,6 +353,7 @@ def get_summary_llm():
         temperature=0.3,
         max_output_tokens=4000,
         timeout=180,
+        max_retries=0,
     )
 
 
@@ -408,7 +369,55 @@ def get_summary_fallback_llm():
         temperature=0.3,
         max_output_tokens=4000,
         timeout=180,
+        max_retries=0,
     )
+
+
+def _invoke_rate_limit_fallback_chain(prompt, input_data, operation: str, index: int = 0):
+    model_factories = (
+        get_rag_fallback_llm,
+        get_summary_llm,
+        get_summary_fallback_llm,
+    )
+    model = model_factories[index]()
+    next_fallback = (
+        (lambda: _invoke_rate_limit_fallback_chain(
+            prompt, input_data, operation, index + 1
+        ))
+        if index + 1 < len(model_factories)
+        else None
+    )
+    chain = prompt | model
+    return invoke_with_api_retries(
+        lambda: chain.invoke(input_data),
+        operation=f"{operation} fallback {index + 1}",
+        rate_limit_fallback=next_fallback,
+    )
+
+
+async def _astream_rate_limit_fallback_chain(
+    prompt, input_data, operation: str, index: int = 0
+):
+    model_factories = (
+        get_rag_fallback_llm,
+        get_summary_llm,
+        get_summary_fallback_llm,
+    )
+    model = model_factories[index]()
+    next_fallback = (
+        (lambda: _astream_rate_limit_fallback_chain(
+            prompt, input_data, operation, index + 1
+        ))
+        if index + 1 < len(model_factories)
+        else None
+    )
+    chain = prompt | model
+    async for chunk in astream_with_api_retries(
+        lambda: chain.astream(input_data),
+        operation=f"{operation} fallback {index + 1}",
+        rate_limit_fallback=next_fallback,
+    ):
+        yield chunk
 
 
 def get_quiz_llm():
@@ -873,7 +882,7 @@ def _agentic_gather_web_content_rag(
     """Agentic web-search router for the RAG chatbot.
 
     Identical contract to _agentic_gather_web_content() but uses
-    ``mistral-small-latest`` (via get_rag_router_llm()) as the tool-calling
+    ``qwen/qwen3.8-27b`` (via get_rag_router_llm()) as the tool-calling
     router so that **no Gemini model is involved in the chatbot pipeline**.
 
     The Summarizer and Quiz callers still use the original function which routes
@@ -899,11 +908,11 @@ def _agentic_gather_web_content_rag(
         if not has_external_intent:
             logger.info(
                 f"RAG: Document context present ({len(existing_doc_context)} chars) and no external "
-                f"keywords in query='{query}'. Bypassing router LLM to conserve Mistral rate limit."
+                f"keywords in query='{query}'. Bypassing router LLM to conserve LLM rate limit."
             )
             return "", False, False, False
 
-    # ── Router LLM call (RAG chatbot path — uses Mistral) ──────────────────────
+    # ── Router LLM call (RAG chatbot path — uses LLM) ──────────────────────
     selected_calls: list = []
     try:
         router_llm = get_rag_router_llm()
@@ -943,17 +952,37 @@ def _agentic_gather_web_content_rag(
                 )),
             ]
 
-        router_response = llm_with_tools.invoke(messages)
+        def call_rate_limit_fallback(index: int = 0):
+            if index == 0:
+                fallback_llm = get_rag_router_llm(
+                    model=GROQ_RATE_LIMIT_FALLBACK_MODEL
+                )
+            elif index == 1:
+                fallback_llm = get_summary_llm()
+            else:
+                fallback_llm = get_summary_fallback_llm()
+            fallback_call = fallback_llm.bind_tools(tools)
+            next_fallback = (
+                (lambda: call_rate_limit_fallback(index + 1)) if index < 2 else None
+            )
+            return invoke_with_api_retries(
+                lambda: fallback_call.invoke(messages),
+                operation=f"RAG tool selector fallback {index + 1}",
+                rate_limit_fallback=next_fallback,
+            )
+
+        router_response = invoke_with_api_retries(
+            lambda: llm_with_tools.invoke(messages),
+            operation="RAG tool selector",
+            rate_limit_fallback=lambda: call_rate_limit_fallback(0),
+        )
         selected_calls = getattr(router_response, "tool_calls", []) or []
 
-        # Pause briefly to prevent back-to-back request collision on Mistral API (1 RPS limit)
-        time.sleep(0.8)
-
-        # Log Mistral router span in LangSmith
+        # Log LLM router span in LangSmith
         if tracer:
             usage = getattr(router_response, "usage_metadata", None) or {}
             tracer.log_llm_call(
-                model          = "ministral-8b-latest",
+                model          = GROQ_DEFAULT_MODEL,
                 prompt_text    = f"User query: {query}\nSubject: {subject_title}",
                 model_settings = {"temperature": 0.1, "max_tokens": 512},
                 usage          = usage,
@@ -961,13 +990,16 @@ def _agentic_gather_web_content_rag(
             )
 
     except Exception as e:
-        logger.warning(f"RAG agentic router (Mistral) failed ({e}); falling back to default tool selection.")
+        logger.warning(
+            "RAG agentic router (LLM) failed "
+            f"({api_error_summary(e)}); falling back to default tool selection."
+        )
         selected_calls = []
 
     # ── Same fallback guarantees as the original function ──────────────────────
 
     if is_topic and not selected_calls:
-        logger.info(f"RAG Mistral router emitted no calls for topic '{query}'; activating intelligent fallback.")
+        logger.info(f"RAG LLM router emitted no calls for topic '{query}'; activating intelligent fallback.")
         academic_keywords = {"llm", "lora", "quantum", "model", "neural", "transformer", "algorithm", "deep learning", "ai", "physics", "math", "genomics", "arxiv"}
         q_lower = query.lower()
         is_academic = any(kw in q_lower for kw in academic_keywords)
@@ -1172,7 +1204,7 @@ def rag_answer(
     # Build existing doc context string for the router (PDF/URL only)
     existing_doc_context = "\n\n".join(context_parts) if (not is_topic and context_parts) else ""
 
-    # --- Agentic web context gathering (RAG chatbot — Mistral router, no Gemini) ---
+    # --- Agentic web context gathering (RAG chatbot — LLM router, no Gemini) ---
     web_content, has_wiki, has_ddg, has_arxiv = _agentic_gather_web_content_rag(
         query=query,
         is_topic=is_topic,
@@ -1225,21 +1257,28 @@ def rag_answer(
 
         memory_vars = memory.load_memory_variables({"input": query})
         chat_history = memory_vars.get("chat_history", [])
-
-        llm_start = time.perf_counter()
-        response = chain.invoke({
+        llm_input = {
             "input": query,
             "context": context_str,
             "chat_history": chat_history,
             "agent_scratchpad": "",
-        })
+        }
+
+        llm_start = time.perf_counter()
+        response = invoke_with_api_retries(
+            lambda: chain.invoke(llm_input),
+            operation="RAG answer generation",
+            rate_limit_fallback=lambda: _invoke_rate_limit_fallback_chain(
+                prompt, llm_input, "RAG answer generation"
+            ),
+        )
         llm_ms = (time.perf_counter() - llm_start) * 1000
 
         # Log LLM span with token usage and cost
         if tracer:
             usage = getattr(response, "usage_metadata", None) or {}
             tracer.log_llm_call(
-                model           = "ministral-8b-latest",
+                model           = GROQ_DEFAULT_MODEL,
                 prompt_text     = context_str,
                 model_settings  = {"temperature": 0.3, "max_tokens": 3500},
                 usage           = usage,
@@ -1254,26 +1293,34 @@ def rag_answer(
             memory.save_context({"input": query}, {"output": answer})
         return answer, memory
     except Exception as e:
-        is_rate_limit = "429" in str(e) or "rate limit" in str(e).lower()
-        logger.warning(f"Primary LLM call failed or rate-limited (rate_limit={is_rate_limit}): {e}. Falling back to secondary LLM.")
+        is_rate_limit = api_error_status(e) == 429
+        logger.warning(
+            "Primary LLM call failed or rate-limited "
+            f"(rate_limit={is_rate_limit}, {api_error_summary(e)}). "
+            "Falling back to secondary LLM."
+        )
         if tracer:
-            tracer.log_error("primary_llm", e)
-        if is_rate_limit:
-            logger.info("Mistral rate limit hit in rag_answer; waiting 2.0s before fallback attempt...")
-            time.sleep(2.0)
+            tracer.log_error("primary_llm", RuntimeError(api_error_summary(e)))
         try:
             fallback_llm = get_rag_fallback_llm()
             chain = prompt | fallback_llm
             memory_vars = memory.load_memory_variables({"input": query})
             chat_history = memory_vars.get("chat_history", [])
-
-            llm_start = time.perf_counter()
-            response = chain.invoke({
+            fallback_input = {
                 "input": query,
                 "context": context_str,
                 "chat_history": chat_history,
                 "agent_scratchpad": "",
-            })
+            }
+
+            llm_start = time.perf_counter()
+            response = invoke_with_api_retries(
+                lambda: chain.invoke(fallback_input),
+                operation="RAG fallback answer generation",
+                rate_limit_fallback=lambda: _invoke_rate_limit_fallback_chain(
+                    prompt, fallback_input, "RAG fallback answer generation", index=1
+                ),
+            )
 
             answer = _clean_llm_response(response.content)
 
@@ -1288,7 +1335,7 @@ def rag_answer(
                         "total_tokens": input_est + output_est,
                     }
                 tracer.log_llm_call(
-                    model           = "ministral-3b-latest",
+                    model           = GROQ_RATE_LIMIT_FALLBACK_MODEL,
                     prompt_text     = context_str,
                     model_settings  = {"temperature": 0.3, "max_tokens": 3500},
                     usage           = usage,
@@ -1317,8 +1364,8 @@ async def rag_answer_stream(
     tracer: Optional[ChatTracer] = None,
 ):
     """
-    Async generator that streams LLM response tokens using Mistral AI only.
-    Primary model: ministral-8b-latest. Fallback: mistral-small-latest.
+    Async generator that streams LLM response tokens through Groq.
+    Primary turns use Qwen 3.8 27B; fallback turns use GPT OSS 20B.
     Gemini is NOT used anywhere in this function.
     Yields individual token strings as they arrive.
     Updates conversation memory upon completion if not a refusal.
@@ -1383,7 +1430,7 @@ async def rag_answer_stream(
     # Build existing doc context string for the router (PDF/URL only)
     existing_doc_context = "\n\n".join(context_parts) if (not is_topic and context_parts) else ""
 
-    # --- Agentic web context gathering (RAG chatbot — Mistral router, no Gemini) ---
+    # --- Agentic web context gathering (RAG chatbot — LLM router, no Gemini) ---
     web_content, has_wiki, has_ddg, has_arxiv = await asyncio.to_thread(
         _agentic_gather_web_content_rag,
         query,
@@ -1432,6 +1479,12 @@ async def rag_answer_stream(
 
     memory_vars = memory.load_memory_variables({"input": query})
     chat_history = memory_vars.get("chat_history", [])
+    llm_input = {
+        "input": query,
+        "context": context_str,
+        "chat_history": chat_history,
+        "agent_scratchpad": "",
+    }
 
     full_answer_parts = []
     first_token_ts: Optional[float] = None
@@ -1444,12 +1497,13 @@ async def rag_answer_stream(
         primary_llm = get_llm()
         chain = prompt | primary_llm
 
-        async for chunk in chain.astream({
-            "input": query,
-            "context": context_str,
-            "chat_history": chat_history,
-            "agent_scratchpad": "",
-        }):
+        async for chunk in astream_with_api_retries(
+            lambda: chain.astream(llm_input),
+            operation="RAG answer stream",
+            rate_limit_fallback=lambda: _astream_rate_limit_fallback_chain(
+                prompt, llm_input, "RAG answer stream"
+            ),
+        ):
             u = getattr(chunk, "usage_metadata", None)
             if u:
                 stream_usage = u
@@ -1462,27 +1516,22 @@ async def rag_answer_stream(
                 yield token
 
     except Exception as e:
-        is_rate_limit = "429" in str(e) or "rate limit" in str(e).lower()
-        logger.warning(f"Primary LLM streaming failed or rate-limited (rate_limit={is_rate_limit}): {e}. Falling back to secondary LLM.")
+        is_rate_limit = api_error_status(e) == 429
+        logger.warning(
+            "Primary LLM streaming failed or rate-limited "
+            f"(rate_limit={is_rate_limit}, {api_error_summary(e)}). "
+            "Falling back to secondary LLM."
+        )
         if tracer:
-            tracer.log_error("primary_llm_stream", e)
+            tracer.log_error("primary_llm_stream", RuntimeError(api_error_summary(e)))
         used_fallback = True
         first_token_ts = None
         ttft_ms = None
         stream_start = time.perf_counter()
-        if is_rate_limit:
-            logger.info("Mistral rate limit hit on primary LLM; waiting 2.0s before fallback attempt...")
-            await asyncio.sleep(2.0)
         try:
-            fallback_llm = get_rag_fallback_llm()
-            chain = prompt | fallback_llm
-
-            async for chunk in chain.astream({
-                "input": query,
-                "context": context_str,
-                "chat_history": chat_history,
-                "agent_scratchpad": "",
-            }):
+            async for chunk in _astream_rate_limit_fallback_chain(
+                prompt, llm_input, "RAG fallback answer stream"
+            ):
                 u = getattr(chunk, "usage_metadata", None)
                 if u:
                     stream_usage = u
@@ -1494,16 +1543,23 @@ async def rag_answer_stream(
                     full_answer_parts.append(token)
                     yield token
         except Exception as fallback_err:
-            logger.error(f"Fallback LLM streaming failed: {fallback_err}")
+            logger.error(
+                f"Fallback LLM streaming failed: {api_error_summary(fallback_err)}"
+            )
             if tracer:
-                tracer.log_error("fallback_llm_stream", fallback_err)
+                tracer.log_error(
+                    "fallback_llm_stream",
+                    RuntimeError(api_error_summary(fallback_err)),
+                )
             raise fallback_err
 
     full_answer = "".join(full_answer_parts)
 
     # Log LLM span with token usage, TTFT, and dynamic pricing
     if tracer:
-        model_name = "ministral-3b-latest" if used_fallback else "ministral-8b-latest"
+        model_name = (
+            GROQ_RATE_LIMIT_FALLBACK_MODEL if used_fallback else GROQ_DEFAULT_MODEL
+        )
         settings_map = (
             {"temperature": 0.3, "max_tokens": 3500}
             if used_fallback
@@ -1550,15 +1606,27 @@ def extract_chat_title(query: str, material_title: Optional[str] = None) -> str:
     try:
         primary_llm = get_llm()
         chain = prompt | primary_llm
-        response = chain.invoke({"query": query})
+        response = invoke_with_api_retries(
+            lambda: chain.invoke({"query": query}),
+            operation="chat title generation",
+            rate_limit_fallback=lambda: _invoke_rate_limit_fallback_chain(
+                prompt, {"query": query}, "chat title generation"
+            ),
+        )
     except Exception as e:
-        logger.warning(f"Primary LLM call failed in extract_chat_title: {e}. Falling back to secondary LLM.")
+        logger.warning(
+            "Primary LLM call failed in extract_chat_title "
+            f"({api_error_summary(e)}). Falling back to secondary LLM."
+        )
         try:
-            fallback_llm = get_rag_fallback_llm()
-            chain = prompt | fallback_llm
-            response = chain.invoke({"query": query})
+            response = _invoke_rate_limit_fallback_chain(
+                prompt, {"query": query}, "fallback chat title generation"
+            )
         except Exception as fallback_err:
-            logger.error(f"Fallback LLM call also failed in extract_chat_title: {fallback_err}")
+            logger.error(
+                "Fallback LLM call also failed in extract_chat_title "
+                f"({api_error_summary(fallback_err)})"
+            )
             clean_q = query.replace('\n', ' ').strip()
             return (clean_q[:40] + '...') if len(clean_q) > 40 else clean_q
 

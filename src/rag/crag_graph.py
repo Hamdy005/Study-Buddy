@@ -51,9 +51,8 @@ def build_graph(
     """
     Construct, wire, and compile the CRAG StateGraph pipeline.
     Multi-model architecture:
-      - Router, triage, reply chitchat, reply refusal: ministral-8b-latest
-      - Retriever (tool selector) & Evaluator: Mistral Medium 3.5 (mistral-medium-latest)
-      - Generator & Fallback: Mistral Large 4 (mistral-large-latest)
+      - All normal graph nodes, including CRAG's retrieval fallback node: Groq Qwen 3.8 27B
+      - Provider-level secondary model after exhausted HTTP 429 retries: Groq GPT OSS 20B
     """
     cfg = settings or default_settings
 
